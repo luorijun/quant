@@ -1,0 +1,163 @@
+/* ============================================================
+   AI 策略平台 · 专属样式
+   ------------------------------------------------------------
+   防守型看板（index.html）只加载 styles.css；
+   本文件只被 platform.html 加载。
+   令牌（颜色/间距/圆角）仍来自 styles.css 的 :root，两边保持一致。
+   ============================================================ */
+/* ============================================================
+   登录 / 注册弹层 + 顶栏用户区
+   ============================================================ */
+.modal-scrim {
+  position: fixed; inset: 0; z-index: 60;
+  background: rgba(4, 7, 12, .7); backdrop-filter: blur(2px);
+}
+.modal {
+  position: fixed; z-index: 61;
+  top: 50%; left: 50%; transform: translate(-50%, -50%);
+  width: min(420px, calc(100vw - 32px));
+  background: var(--panel); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg); padding: var(--s5);
+  box-shadow: var(--shadow-modal), var(--edge-top);
+}
+.modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--s3); }
+.modal-head h2 { font-size: var(--fs-lg); margin: 0; color: var(--text-bright); }
+.modal .seg { margin-bottom: var(--s3); }
+.modal .export-row { margin-top: var(--s3); }
+
+.user-pill { display: inline-flex; align-items: center; gap: var(--s2); }
+.user-name { color: var(--text); font-size: var(--fs-xs); font-weight: 600; }
+.user-role {
+  color: var(--text-dim); font-size: var(--fs-2xs); font-family: var(--mono);
+  border: 1px solid var(--border); border-radius: var(--radius-pill); padding: 1px 6px;
+}
+.tag-own {
+  color: var(--primary); font-size: var(--fs-2xs); font-family: var(--mono);
+  border: 1px solid var(--primary-line); border-radius: 4px; padding: 0 4px;
+}
+
+/* ==========================================================
+   AI 策略助手：面板 / 对话 / diff
+   ========================================================== */
+.ai-panel {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: var(--s4);
+  margin-bottom: var(--s4);
+  box-shadow: var(--shadow-card), var(--edge-top);
+}
+.ai-panel-head {
+  display: flex; align-items: baseline; gap: var(--s2); flex-wrap: wrap; margin-bottom: var(--s3);
+}
+.ai-title {
+  color: var(--primary); font-size: var(--fs-md); font-weight: 600; letter-spacing: .02em;
+}
+#ai-instruction {
+  width: 100%; resize: vertical;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: var(--s3);
+  color: var(--text); font-family: var(--font); font-size: var(--fs-sm); line-height: 1.65;
+}
+#ai-instruction:focus {
+  outline: none; border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, .1);
+}
+.ai-result { margin-top: var(--s3); }
+.ai-explanation { color: var(--text-soft); font-size: var(--fs-sm); line-height: 1.7; margin: 0 0 6px; }
+.ai-notes { margin: 0; padding-left: var(--s4); }
+.ai-notes li { color: var(--warn-text); font-size: var(--fs-xs); line-height: 1.7; }
+.ai-symbols {
+  color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.7;
+  margin: 0 0 var(--s3); word-break: break-all;
+}
+
+.ai-chat {
+  list-style: none; margin: 0 0 var(--s3); padding: 0;
+  max-height: 240px; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.ai-chat-empty { color: var(--text-dim); font-size: var(--fs-xs); padding: 4px 0; }
+.ai-msg {
+  display: flex; gap: var(--s2); align-items: baseline;
+  padding: 6px 10px; border-radius: var(--radius-sm); font-size: var(--fs-xs); line-height: 1.65;
+}
+.ai-msg-who { font-size: var(--fs-2xs); font-family: var(--mono); flex: 0 0 auto; }
+.ai-msg-user { background: rgba(56, 189, 248, .07); }
+.ai-msg-user .ai-msg-who { color: var(--primary); }
+.ai-msg-ai { background: rgba(245, 165, 36, .06); }
+.ai-msg-ai .ai-msg-who { color: var(--warn); }
+.ai-msg-text { color: var(--text-soft); white-space: pre-wrap; word-break: break-word; }
+
+.ai-diff { margin-top: var(--s3); }
+.ai-diff-title { color: var(--text-dim); font-size: var(--fs-xs); margin-bottom: 6px; }
+.ai-diff-body {
+  margin: 0; padding: var(--s3);
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-family: var(--mono); font-size: var(--fs-xs); line-height: 1.6;
+  max-height: 300px; overflow: auto; white-space: pre;
+}
+.ai-diff-add { color: var(--down); background: rgba(33, 186, 114, .1); display: block; }
+.ai-diff-del { color: var(--up); background: rgba(244, 84, 76, .1); display: block; }
+
+textarea#strategy-code {
+  width: 100%; resize: vertical;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: var(--s3);
+  color: var(--text); font-family: var(--mono); font-size: var(--fs-sm); line-height: 1.65;
+}
+textarea#strategy-code:focus {
+  outline: none; border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, .1);
+}
+.code-block {
+  margin: var(--s3) 0 0; padding: var(--s3) var(--s4);
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text-dim); font-family: var(--mono); font-size: var(--fs-xs); line-height: 1.6;
+  max-height: 320px; overflow: auto; white-space: pre;
+}
+
+/* 因子 FDR 表 / 回测交易表 / 策略表：列距 */
+#factor-bench-table th:nth-child(4), #factor-bench-table td:nth-child(4),
+#factor-bench-table th:nth-child(5), #factor-bench-table td:nth-child(5) { min-width: 76px; }
+#factor-bench-table th:nth-child(6), #factor-bench-table td:nth-child(6) { min-width: 128px; padding-left: var(--s3); }
+#factor-bench-table th:nth-child(7), #factor-bench-table td:nth-child(7) { min-width: 92px; padding-left: var(--s3); }
+
+#bt-trades-table th:nth-child(2), #bt-trades-table td:nth-child(2),
+#bt-trades-table th:nth-child(3), #bt-trades-table td:nth-child(3) { min-width: 88px; }
+#bt-trades-table th:nth-child(4), #bt-trades-table td:nth-child(4) { min-width: 112px; padding-left: var(--s3); }
+#bt-trades-table th:nth-child(5), #bt-trades-table td:nth-child(5) { min-width: 88px; padding-left: var(--s3); }
+#bt-trades-table th:nth-child(6), #bt-trades-table td:nth-child(6) { min-width: 72px; padding-left: var(--s3); }
+
+#strategy-table th:nth-child(1), #strategy-table td:nth-child(1) { min-width: 128px; }
+#strategy-table th:nth-child(2), #strategy-table td:nth-child(2) { min-width: 104px; padding-left: var(--s3); }
+#strategy-table th:nth-child(3), #strategy-table td:nth-child(3) { min-width: 80px; padding-left: var(--s3); }
+#strategy-table th:nth-child(4), #strategy-table td:nth-child(4) { min-width: 80px; padding-left: var(--s3); }
+#strategy-table th:nth-child(5), #strategy-table td:nth-child(5) { min-width: 80px; padding-left: var(--s3); }
+#strategy-table th:nth-child(6), #strategy-table td:nth-child(6) { min-width: 64px; padding-left: var(--s3); }
+#strategy-table th:nth-child(7), #strategy-table td:nth-child(7) { min-width: 144px; padding-left: var(--s3); }
+
+/* ============================================================
+   策略选股：结果表
+   ============================================================ */
+#screen-table { table-layout: fixed; }
+/* 这张表的表头没有排序按钮，padding 得自己给：
+   .data-table thead th 的 padding 是 0（默认在 .th-sort 按钮上），
+   不补上的话表头文字会直接贴住列边，和右邻的表头糊在一起。 */
+#screen-table thead th { padding: 10px var(--s3); }
+#screen-table thead th.num { padding-right: var(--s5); }
+#screen-table td.col-sw {
+  font-family: var(--mono); font-variant-numeric: tabular-nums;
+  font-weight: 600; color: var(--warn-text);
+}
+#screen-table td.col-industry { white-space: normal; overflow-wrap: anywhere; }
+
+/* 平台品牌位：和防守型区分开 */
+.platform-mark {
+  display: inline-flex; align-items: center; gap: 6px;
+  color: var(--primary); font-family: var(--mono); font-size: var(--fs-2xs);
+  border: 1px solid var(--primary-line); border-radius: var(--radius-pill);
+  padding: 2px 8px; background: var(--primary-dim);
+}

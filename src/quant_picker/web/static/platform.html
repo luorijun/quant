@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>AI 策略平台 · 策略工作台</title>
+<link rel="stylesheet" href="styles.css?v=6">
+<link rel="stylesheet" href="design-system.css?v=1">
+<link rel="stylesheet" href="platform.css?v=2">
+<script>
+/* 样式表自愈：服务在「返回 HTML」与「返回 CSS」之间挂掉时，浏览器会留下裸 HTML
+   且永远不会自己恢复。检测样式表是否真的生效，没生效就自动重载（最多 3 次）。 */
+(function () {
+  var KEY = 'qd_css_retry';
+  function applied() {
+    try {
+      var sheets = document.styleSheets;
+      if (!sheets || !sheets.length) return false;
+      var rules = sheets[0].cssRules;
+      return !!(rules && rules.length);
+    } catch (e) { return false; }
+  }
+  function check() {
+    if (applied()) {
+      try { window.sessionStorage.removeItem(KEY); } catch (e) { /* 隐私模式忽略 */ }
+      return;
+    }
+    var tries = 0;
+    try { tries = parseInt(window.sessionStorage.getItem(KEY) || '0', 10) || 0; } catch (e) { tries = 0; }
+    if (tries >= 3) return;
+    try { window.sessionStorage.setItem(KEY, String(tries + 1)); } catch (e) { /* 忽略 */ }
+    window.setTimeout(function () { window.location.reload(); }, 600 * (tries + 1));
+  }
+  if (document.readyState === 'complete') { check(); }
+  else { window.addEventListener('load', check); }
+})();
+</script>
+</head>
+<body>
+<a class="skip-link" href="#main">跳到主内容</a>
+
+<div class="app ds-shell">
+
+  <aside class="rail ds-rail">
+    <div class="ds-rail-brand">
+      <span class="rail-brand" aria-hidden="true">QDP</span>
+      <span class="ds-brand-text"><b>策略平台</b><i>自带策略 · 因子 · 回测</i></span>
+    </div>
+    <nav class="rail-nav ds-rail-nav" role="tablist" aria-label="视图切换">
+
+      <button type="button" class="nav-tab ds-rail-item is-active" role="tab" id="tab-strategies"
+              aria-controls="view-strategies" aria-selected="true"
+              data-view="strategies" data-title="策略工作台" data-sub="AI 写策略 · 沙箱校验 · 我的策略库">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
+        <span class="rail-label">
+          <span class="ds-rail-label">策略工作台</span>
+          <span class="ds-rail-sub">写策略 · 校验 · 库</span>
+        </span>
+      </button>
+
+      <button type="button" class="nav-tab ds-rail-item" role="tab" id="tab-screener"
+              aria-controls="view-screener" aria-selected="false"
+              data-view="screener" data-title="策略选股" data-sub="用你的策略给选股加一道关">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18l-7 8v6l-4 2v-8L3 4z"/></svg>
+        <span class="rail-label">
+          <span class="ds-rail-label">策略选股</span>
+          <span class="ds-rail-sub">第 4 道关卡</span>
+        </span>
+      </button>
+
+      <button type="button" class="nav-tab ds-rail-item" role="tab" id="tab-factors"
+              aria-controls="view-factors" aria-selected="false"
+              data-view="factors" data-title="因子研究" data-sub="IC / Rank-IC · 分位收益 · FDR 基准">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 12.5l9 5 9-5"/></svg>
+        <span class="rail-label">
+          <span class="ds-rail-label">因子研究</span>
+          <span class="ds-rail-sub">IC · 分位 · FDR</span>
+        </span>
+      </button>
+
+      <button type="button" class="nav-tab ds-rail-item" role="tab" id="tab-backtest"
+              aria-controls="view-backtest" aria-selected="false"
+              data-view="backtest" data-title="回测" data-sub="净值曲线 · 绩效 · 交易明细">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17l6-6 4 4 7-8"/><path d="M15 7h5v5"/></svg>
+        <span class="rail-label">
+          <span class="ds-rail-label">回测</span>
+          <span class="ds-rail-sub">净值 · 绩效</span>
+        </span>
+      </button>
+
+    </nav>
+
+    <div class="ds-rail-foot">
+      <div class="ds-badge defense" id="rail-regime" title="当前市场状态（确定性计算）">状态读取中…</div>
+    </div>
+  </aside>
+
+  <div class="app-main ds-main-col">
+    <header class="topbar ds-topbar">
+      <div class="ds-page-title">
+        <h1 id="page-title">策略工作台</h1>
+        <p class="topbar-sub" id="page-sub">AI 写策略 · 沙箱校验 · 我的策略库</p>
+      </div>
+
+      <div class="topbar-actions ds-topbar-actions">
+        <a class="btn btn-ghost btn-sm" href="/" target="_blank" rel="noopener">防守型看板 ↗</a>
+        <span class="user-pill" id="user-pill">
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-auth-open">登录</button>
+        </span>
+      </div>
+    </header>
+
+    <!-- 市场态势条：与防守型看板同一份数据、同一套组件 -->
+    <div class="ds-regime-strip" id="regime-strip" data-regime-strip role="status" aria-live="polite"></div>
+
+    <main id="main" class="ds-content">
+
+    <!-- ============ 策略（用户自带策略） ============ -->
+  <section class="view" id="view-strategies" role="tabpanel" aria-labelledby="tab-strategies" hidden>
+    <section class="panel">
+      <div class="panel-head"><h2>平台状态</h2><span class="panel-note" id="platform-status-note"></span></div>
+      <div class="kpi-grid" id="platform-status-cards"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>我的策略</h2><span class="panel-note" id="strategy-list-meta"></span></div>
+      <div class="state-block" id="strategy-loading" hidden>正在加载策略…</div>
+      <div class="state-block state-error" id="strategy-error" hidden></div>
+      <div class="table-wrap" id="strategy-table-wrap" hidden>
+        <table class="data-table" id="strategy-table">
+          <caption class="sr-only">策略列表</caption>
+          <thead>
+            <tr>
+              <th scope="col">名称</th>
+              <th scope="col">标识</th>
+              <th scope="col">类型</th>
+              <th scope="col">可见性</th>
+              <th scope="col" class="num">标的数</th>
+              <th scope="col">来源</th>
+              <th scope="col">更新时间</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody id="strategy-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>新建 / 校验策略</h2>
+        <span class="panel-note">代码在受限沙箱中编译，与 QuantDinger 同等强度：拦截文件、网络、子进程与 eval/exec。</span>
+      </div>
+      <div class="field-grid">
+        <label class="field"><span class="field-label">策略名称</span>
+          <input type="text" id="strategy-name" placeholder="例如：我的均线策略" autocomplete="off">
+        </label>
+        <label class="field"><span class="field-label">可见性</span>
+          <select id="strategy-visibility">
+            <option value="private">私有</option>
+            <option value="public">公开</option>
+          </select>
+        </label>
+      </div>
+      <div class="ai-panel">
+        <div class="ai-panel-head">
+          <span class="ai-title">AI 策略助手</span>
+          <span class="panel-note">用自然语言写或改策略。提问只回解释；要改代码时返回完整新源码并高亮改动行。生成的代码会先在受限沙箱里校验。</span>
+        </div>
+        <p class="ai-symbols" id="ai-symbols">可回测标的加载中…</p>
+        <ol class="ai-chat" id="ai-chat"></ol>
+        <textarea id="ai-instruction" rows="3" spellcheck="false"
+          placeholder="例如：写一个 20 日均线上穿 60 日均线买入、下穿卖出、止损 8% 的策略"></textarea>
+        <div class="export-row">
+          <button type="button" class="btn" id="btn-ai-generate">发送</button>
+          <button type="button" class="btn btn-ghost" id="btn-ai-refine">带着当前代码改</button>
+          <button type="button" class="btn btn-ghost" id="btn-ai-clear">清空对话</button>
+          <span class="panel-note" id="ai-note"></span>
+        </div>
+        <div class="state-block state-error" id="ai-error" hidden></div>
+        <div class="ai-result" id="ai-result" hidden>
+          <p class="ai-explanation" id="ai-explanation"></p>
+          <ul class="ai-notes" id="ai-notes"></ul>
+          <div class="ai-diff" id="ai-diff"></div>
+        </div>
+      </div>
+
+      <label class="field field-block"><span class="field-label">策略代码</span>
+        <textarea id="strategy-code" rows="14" spellcheck="false"></textarea>
+      </label>
+      <div class="export-row">
+        <button type="button" class="btn btn-ghost" id="btn-strategy-verify">仅校验</button>
+        <button type="button" class="btn btn-ghost" id="btn-strategy-run">试跑回测</button>
+        <button type="button" class="btn" id="btn-strategy-save">编译并保存</button>
+        <span class="panel-note" id="strategy-form-note"></span>
+      </div>
+      <div class="state-block state-error" id="strategy-form-error" hidden></div>
+      <pre class="code-block" id="strategy-manifest" hidden></pre>
+      <div id="strategy-run-result" hidden></div>
+    </section>
+  </section>
+
+  
+  <!-- ============ 策略选股（平台独有） ============ -->
+  <section class="view" id="view-screener" role="tabpanel" aria-labelledby="tab-screener" hidden>
+    <section class="panel">
+      <div class="panel-head">
+        <h2>策略选股</h2>
+        <span class="panel-note">你的策略在防守型内核之后加一道关：策略持仓 ∩ Stage3 候选池。策略失败不中断选股，会退回内置三关。</span>
+      </div>
+      <div class="field-grid">
+        <label class="field"><span class="field-label">策略</span>
+          <select id="screen-strategy"><option value="">加载中…</option></select>
+        </label>
+        <label class="field"><span class="field-label">把关模式</span>
+          <select id="screen-mode">
+            <option value="filter" selected>过滤 · 只保留策略持仓</option>
+            <option value="weight">权重 · 不剔除，改用策略权重</option>
+          </select>
+        </label>
+        <label class="field"><span class="field-label">Top N</span>
+          <input type="number" id="screen-top" value="10" min="1" max="50" step="1">
+        </label>
+      </div>
+      <label class="check" for="screen-deep">
+        <input type="checkbox" id="screen-deep">
+        <span>同时跑深度尽调（德尔菲 15 研究 + 10 投票，更慢更全）</span>
+      </label>
+      <div class="export-row">
+        <button type="button" class="btn btn-primary" id="btn-screen-run">开始策略选股</button>
+        <span class="panel-note" id="screen-note"></span>
+      </div>
+      <div class="state-block state-error" id="screen-error" hidden></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>任务进度</h2><span class="panel-note" id="screen-task-id"></span></div>
+      <div class="progress-block">
+        <div class="progress-head">
+          <span class="progress-stage" id="screen-stage">尚未运行</span>
+          <span class="progress-pct num" id="screen-pct">0%</span>
+        </div>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="screen-bar-outer">
+          <div class="progress-fill" id="screen-bar" style="width:0%"></div>
+        </div>
+        <p class="progress-msg" id="screen-msg">—</p>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>选股结果</h2><span class="panel-note" id="screen-meta"></span></div>
+      <div class="state-block" id="screen-empty" hidden>
+        <p><strong>还没有结果。</strong></p>
+        <p>先在「策略工作台」写好并保存一个策略，再回到这里用它把关。</p>
+      </div>
+      <div class="table-wrap" id="screen-table-wrap" hidden>
+        <table class="data-table" id="screen-table">
+          <caption class="sr-only">策略选股结果</caption>
+          <colgroup>
+            <!-- 百分比列宽：配合 table-layout: fixed，列宽不随视口变形，
+                 数字列右对齐时也不会和下一列的表头贴在一起 -->
+            <col style="width:9%"><col style="width:16%"><col style="width:10%">
+            <col style="width:9%"><col style="width:24%"><col style="width:16%">
+            <col style="width:16%">
+          </colgroup>
+          <thead>
+            <tr>
+              <th scope="col">代码</th>
+              <th scope="col">名称</th>
+              <th scope="col" class="num">现价</th>
+              <th scope="col" class="num">PE</th>
+              <th scope="col">行业</th>
+              <th scope="col" class="num">策略权重</th>
+              <th scope="col" class="num">组合权重</th>
+            </tr>
+          </thead>
+          <tbody id="screen-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </section>
+
+    <!-- ============ 因子研究（蒸馏能力） ============ -->
+  <section class="view" id="view-factors" role="tabpanel" aria-labelledby="tab-factors" hidden>
+    <section class="panel">
+      <div class="panel-head toolbar">
+        <h2>因子研究</h2>
+        <div class="toolbar-controls">
+          <label class="field"><span class="field-label">持有期</span>
+            <select id="factor-holding">
+              <option value="5">5 日</option>
+              <option value="10">10 日</option>
+              <option value="20" selected>20 日</option>
+              <option value="40">40 日</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-factor-refresh">重新计算</button>
+          <span class="toolbar-meta" id="factor-meta"></span>
+        </div>
+      </div>
+
+      <div class="state-block" id="factor-loading" hidden>正在计算因子与 IC…</div>
+      <div class="state-block state-error" id="factor-error" hidden></div>
+      <div class="state-block" id="factor-empty" hidden>
+        <p><strong>暂无可检验的选股结果。</strong></p>
+        <p id="factor-empty-hint">先到「运行台」跑一次选股，本页会用最终置信度作为评分、用历史行情算前瞻收益，给出 IC 与 FDR 检验。</p>
+      </div>
+
+      <div id="factor-body" hidden>
+        <h2>排序预测力</h2>
+        <div class="kpi-grid" id="factor-kpis"></div>
+
+        <h2>分位收益</h2>
+        <span class="panel-note" id="factor-quantile-note"></span>
+        <div class="chart-host" id="factor-quantile-chart"></div>
+
+        <h2>因子 FDR 基准</h2>
+        <span class="panel-note" id="factor-bench-note"></span>
+        <div class="table-wrap">
+          <table class="data-table" id="factor-bench-table">
+            <caption class="sr-only">多因子 Benjamini-Hochberg FDR 检验结果</caption>
+            <thead>
+              <tr>
+                <th scope="col">因子</th>
+                <th scope="col" class="num">样本</th>
+                <th scope="col" class="num">Rank-IC</th>
+                <th scope="col" class="num">p 值</th>
+                <th scope="col" class="num">q 值</th>
+                <th scope="col">方向</th>
+                <th scope="col">判定</th>
+              </tr>
+            </thead>
+            <tbody id="factor-bench-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </section>
+
+    <!-- ============ 回测（蒸馏能力） ============ -->
+  <section class="view" id="view-backtest" role="tabpanel" aria-labelledby="tab-backtest" hidden>
+    <section class="panel">
+      <div class="panel-head toolbar">
+        <h2>回测</h2>
+        <div class="toolbar-controls">
+          <label class="field"><span class="field-label">持有期</span>
+            <select id="bt-holding">
+              <option value="5">5 日</option>
+              <option value="10">10 日</option>
+              <option value="20" selected>20 日</option>
+              <option value="40">40 日</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-bt-refresh">重新回测</button>
+          <span class="toolbar-meta" id="bt-meta"></span>
+        </div>
+      </div>
+
+      <div class="state-block" id="bt-loading" hidden>正在回测选股结论…</div>
+      <div class="state-block state-error" id="bt-error" hidden></div>
+      <div class="state-block" id="bt-empty" hidden>
+        <p><strong>暂无可回测的选股结果。</strong></p>
+        <p>回测会把买入区间、卖出区间与止损变成一条持仓规则，按逐日盯市计算净值。</p>
+      </div>
+
+      <div id="bt-body" hidden>
+        <h2>绩效</h2>
+        <div class="kpi-grid" id="bt-kpis"></div>
+
+        <h2>净值曲线</h2>
+        <span class="panel-note" id="bt-curve-note"></span>
+        <div class="chart-host" id="bt-curve-chart"></div>
+
+        <h2>交易明细</h2>
+        <div class="table-wrap">
+          <table class="data-table" id="bt-trades-table">
+            <caption class="sr-only">回测交易明细</caption>
+            <thead>
+              <tr>
+                <th scope="col">代码</th>
+                <th scope="col" class="num">买入价</th>
+                <th scope="col" class="num">卖出价</th>
+                <th scope="col">离场原因</th>
+                <th scope="col" class="num">净收益</th>
+                <th scope="col" class="num">权重</th>
+              </tr>
+            </thead>
+            <tbody id="bt-trades-tbody"></tbody>
+          </table>
+        </div>
+        <p class="table-hint" id="bt-skipped-note"></p>
+      </div>
+    </section>
+  </section>
+
+</main>
+  </div><!-- /.app-main -->
+</div><!-- /.app -->
+
+<!-- ============ 登录 / 注册 ============ -->
+<div class="modal-scrim" id="auth-scrim" hidden></div>
+<div class="modal" id="auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-title" hidden>
+  <div class="modal-head">
+    <h2 id="auth-title">登录</h2>
+    <button type="button" class="btn btn-ghost btn-sm" id="btn-auth-close" aria-label="关闭">×</button>
+  </div>
+  <div class="seg" role="tablist" aria-label="登录或注册" id="auth-mode">
+    <button type="button" class="seg-btn is-active" data-mode="login" aria-pressed="true">登录</button>
+    <button type="button" class="seg-btn" data-mode="register" aria-pressed="false">注册</button>
+  </div>
+  <label class="field field-block"><span class="field-label">用户名</span>
+    <input type="text" id="auth-username" autocomplete="username" placeholder="3-30 位字母开头">
+  </label>
+  <label class="field field-block" id="auth-email-row" hidden><span class="field-label">邮箱（可选）</span>
+    <input type="email" id="auth-email" autocomplete="email">
+  </label>
+  <label class="field field-block"><span class="field-label">密码</span>
+    <input type="password" id="auth-password" autocomplete="current-password" placeholder="至少 6 位">
+  </label>
+  <div class="state-block state-error" id="auth-error" hidden></div>
+  <div class="export-row">
+    <button type="button" class="btn" id="btn-auth-submit">登录</button>
+    <span class="panel-note" id="auth-note">登录后，你的策略会归属到你名下。</span>
+  </div>
+</div>
+
+<script src="regime.js?v=1"></script>
+<script src="platform.js?v=5"></script>
+
+</body>
+</html>

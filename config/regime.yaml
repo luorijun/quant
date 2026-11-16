@@ -1,0 +1,85 @@
+# ==========================================
+# 市场状态（regime）检测配置 v1.0
+# 定位: 攻防自适应的「状态路由」输入。三票（ERP + 趋势 + 波动率）→ 四状态。
+#
+# 硬约束: 本文件的阈值与投票规则由确定性引擎执行，LLM 不得覆盖 regime_state。
+#
+# --- 数据通道实测结论（本机 2026-11-11 验证，详见 docs/architecture/regime-data-sources.md）---
+#   1. 中证指数官方估值接口 stock_zh_index_value_csindex 每个指数只给「近 20 个交易日」，
+#      撑不起长窗口 z-score —— 不可用于 ERP。
+#   2. 中证全指(000985) 的新浪日线只到 2016-06-13，且无长历史 PE —— 不可用。
+#   3. 可用口径: 乐咕乐股指数 PE（ak.stock_index_pe_lg）—— 中证800 自 2007-01 起月度序列，
+#      含「滚动市盈率」即 PE_TTM；本文件 ERP 改用中证800。
+#   4. 中债国债 10Y（ak.bond_china_yield）单次请求跨度必须 < 1 年，超出会静默返回空表；
+#      需按年分段拉取后拼接（见 data.bond.fetch_chunk_months）。
+# ==========================================
+
+version: 1
+
+signals:
+  erp:
+    # ERP = 1 / PE_TTM − 10 年期国债到期收益率
+    index: "000906.SH"            # 中证800（公开 PE 历史只有中证800/沪深300等有长序列）
+    index_name_cn: "中证800"
+    pe_source: "akshare:stock_index_pe_lg"   # 乐咕乐股指数 PE（月度，含滚动市盈率=PE_TTM）
+    pe_field: "滚动市盈率"
+    bond_source: "akshare:bond_china_yield" # 中国债券信息网国债收益率曲线
+    bond_curve: "中债国债收益率曲线"
+    bond_column: "10年"
+    erp_formula: "1/pe_ttm - cn10y/100"
+    # 方案原文写「滚动 2500 日」；公开 PE 历史只有月度粒度（中证800 自 2007-01 起 239 个观测），
+    # 故窗口按「观测数」定义：120 个观测 = 约 10 年。
+    window: 120
+    min_samples: 60
+    offense_threshold: 1.0        # z-score ≥ +1.0 投 offense
+    defense_threshold: -1.0       # z-score ≤ -1.0 投 defense
+
+  trend:
+    index: "000906.SH"            # 中证800 日线
+    index_source: "akshare:stock_zh_index_daily"
+    fast_ma: 100
+    slow_ma: 200
+    # offense: close > slow_ma 且 fast_ma 上行；defense: close < slow_ma 且 fast_ma 下行
+    min_bars: 260                 # 慢均线需要的最少样本
+
+  vol:
+    index: "000906.SH"
+    short: 20                     # 20 日已实现波动率
+    long: 60                      # 60 日已实现波动率
+    rising_threshold: 0.10        # 短 > 长 × 1.10 判为波动抬头 → defense
+    # 方案只定义了波动率的 defense 方向；投票制需要 offense 方向，
+    # 否则该票恒为 neutral、OFFENSIVE 永远拿不到三票。
+    # 这里做对称扩展（短 < 长 × 0.90 → offense），已在文档中显式登记为设计决策。
+    falling_threshold: 0.10
+    annualize: 252
+
+voting:
+  rule: majority                 # 三票多数
+  # 净票差 net = offense 票数 − defense 票数（范围 -3..+3）→ 四状态映射。
+  # 方案只写了「三票多数 + 四状态」，未给出从票数到四状态的映射规则；
+  # 这里显式定标（规约为唯一真相源，代码不写死）。按阈值从高到低匹配，net >= 阈值即命中：
+  #   net ≥ +2 全攻 / net = +1 谨慎进攻 / net = 0 或 −1 谨慎防守 / net ≤ −2 全守。
+  # net = 0 归入谨慎防守，是「不确定时少下注」的风险优先取向：
+  #   净票差为 0 只可能是「三票全中立」或「一攻一守一中立」，两种都不支持进攻权重。
+  score_mapping:      # 净票差 → 状态的阈值下界（降序匹配）
+    OFFENSIVE: 2
+    CAUTIOUS_OFFENSIVE: 1
+    CAUTIOUS_DEFENSIVE: -1
+    DEFENSIVE: -2
+  veto_upgrade: true
+  veto_condition:
+    vol_direction: defense
+    index_1d_return_lt: -0.02    # 指数当日跌幅 > 2%
+  hysteresis_days: 2             # 状态需连续 2 日确认才切换（否决升级不受滞回限制）
+
+output:
+  path: "output/regime/{date}.json"
+  history_path: "output/regime/_history.json"   # 滞回状态机（已确认状态 + 待确认候选）
+  compute_time: "post_close"
+
+data:
+  cache_dir: "regime"            # 相对 cache_dir()：cache/regime/
+  cache_ttl_hours: 12            # 长历史序列的本地缓存有效期
+  bond:
+    fetch_chunk_months: 12       # 中债接口按 12 个月分段拉取
+    history_start: "2015-01-01"  # 中债 10Y 回溯起点

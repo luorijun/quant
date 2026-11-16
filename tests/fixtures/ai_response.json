@@ -1,0 +1,301 @@
+{
+  "reply": "策略在 601088.SH 上计算20日与60日均线，均线金叉时以50%目标仓位买入，并同时设置8%止损和25%止盈；死叉时清仓。",
+  "intent": "edit",
+  "code": "import numpy as np\n\n\ndef initialize(context):\n    context.set_universe([\"601088.SH\"])\n    context.set_benchmark(\"601088.SH\")\n    context.set_warmup(65)\n    context.subscribe(\n        frequency=\"1d\",\n        fields=[\"open\", \"high\", \"low\", \"close\", \"volume\"]\n    )\n\n\ndef handle_data(context, data):\n    symbol = \"601088.SH\"\n\n    history = data.history([symbol], 61, \"close\")\n    if symbol not in history:\n        return\n\n    close_values = history[symbol][\"close\"].dropna().values\n    if len(close_values) < 61:\n        return\n\n    fast_now = np.mean(close_values[-20:])\n    slow_now = np.mean(close_values[-60:])\n    fast_prev = np.mean(close_values[-21:-1])\n    slow_prev = np.mean(close_values[-61:-1])\n\n    golden_cross = fast_now > slow_now and fast_prev <= slow_prev\n    death_cross = fast_now < slow_now and fast_prev >= slow_prev\n\n    position = context.portfolio.positions.get(symbol)\n    held_amount = 0\n    if position is not None:\n        held_amount = position.amount\n\n    if death_cross:\n        if held_amount > 0:\n            order_target_percent(\n                symbol,\n                0,\n                reason=\"20日均线下穿60日均线，清仓\"\n            )\n        return\n\n    if golden_cross and held_amount <= 0:\n        order_target_percent(\n            symbol,\n            0.5,\n            reason=\"20日均线上穿60日均线，建立50%仓位\",\n            stop_loss_pct=0.08,\n            take_profit_pct=0.25\n        )",
+  "changed": true,
+  "diff": [
+    {
+      "op": "add",
+      "text": "import numpy as np"
+    },
+    {
+      "op": "add",
+      "text": ""
+    },
+    {
+      "op": "add",
+      "text": ""
+    },
+    {
+      "op": "add",
+      "text": "def initialize(context):"
+    },
+    {
+      "op": "add",
+      "text": "    context.set_universe([\"601088.SH\"])"
+    },
+    {
+      "op": "add",
+      "text": "    context.set_benchmark(\"601088.SH\")"
+    },
+    {
+      "op": "add",
+      "text": "    context.set_warmup(65)"
+    },
+    {
+      "op": "add",
+      "text": "    context.subscribe("
+    },
+    {
+      "op": "add",
+      "text": "        frequency=\"1d\","
+    },
+    {
+      "op": "add",
+      "text": "        fields=[\"open\", \"high\", \"low\", \"close\", \"volume\"]"
+    },
+    {
+      "op": "add",
+      "text": "    )"
+    },
+    {
+      "op": "add",
+      "text": ""
+    },
+    {
+      "op": "add",
+      "text": ""
+    },
+    {
+      "op": "add",
+      "text": "def handle_data(context, data):"
+    },
+    {
+      "op": "add",
+      "text": "    symbol = \"601088.SH\""
+    },
+    {
+      "op": "add",
+      "text": ""
+    },
+    {
+      "op": "add",
+      "text": "    history = data.history([symbol], 61, \"close\")"
+    },
+    {
+      "op": "add",
+      "text": "    if symbol not in history:"
+    },
+    {
+      "op": "add",
+      "text": "        return"
+    },
+    {
+      "op": "add",
+      "text": ""
+    },
+    {
+      "op": "add",
+      "text": "    close_values = history[symbol][\"close\"].dropna().values"
+    },
+    {
+      "op": "add",
+      "text": "    if len(close_values) < 61:"
+    },
+    {
+      "op": "add",
+      "text": "        return"
+    },
+    {
+      "op": "add",
+      "text": ""
+    },
+    {
+      "op": "add",
+      "text": "    fast_now = np.mean(close_values[-20:])"
+    },
+    {
+      "op": "add",
+      "text": "    slow_now = np.mean(close_values[-60:])"
+    },
+    {
+      "op": "add",
+      "text": "    fast_prev = np.mean(close_values[-21:-1])"
+    },
+    {
+      "op": "add",
+      "text": "    slow_prev = np.mean(close_values[-61:-1])"
+    },
+    {
+      "op": "add",
+      "text": ""
+    },
+    {
+      "op": "add",
+      "text": "    golden_cross = fast_now > slow_now and fast_prev <= slow_prev"
+    },
+    {
+      "op": "add",
+      "text": "    death_cross = fast_now < slow_now and fast_prev >= slow_prev"
+    },
+    {
+      "op": "add",
+      "text": ""
+    },
+    {
+      "op": "add",
+      "text": "    position = context.portfolio.positions.get(symbol)"
+    },
+    {
+      "op": "add",
+      "text": "    held_amount = 0"
+    },
+    {
+      "op": "add",
+      "text": "    if position is not None:"
+    },
+    {
+      "op": "add",
+      "text": "        held_amount = position.amount"
+    },
+    {
+      "op": "add",
+      "text": ""
+    },
+    {
+      "op": "add",
+      "text": "    if death_cross:"
+    },
+    {
+      "op": "add",
+      "text": "        if held_amount > 0:"
+    },
+    {
+      "op": "add",
+      "text": "            order_target_percent("
+    },
+    {
+      "op": "add",
+      "text": "                symbol,"
+    },
+    {
+      "op": "add",
+      "text": "                0,"
+    },
+    {
+      "op": "add",
+      "text": "                reason=\"20日均线下穿60日均线，清仓\""
+    },
+    {
+      "op": "add",
+      "text": "            )"
+    },
+    {
+      "op": "add",
+      "text": "        return"
+    },
+    {
+      "op": "add",
+      "text": ""
+    },
+    {
+      "op": "add",
+      "text": "    if golden_cross and held_amount <= 0:"
+    },
+    {
+      "op": "add",
+      "text": "        order_target_percent("
+    },
+    {
+      "op": "add",
+      "text": "            symbol,"
+    },
+    {
+      "op": "add",
+      "text": "            0.5,"
+    },
+    {
+      "op": "add",
+      "text": "            reason=\"20日均线上穿60日均线，建立50%仓位\","
+    },
+    {
+      "op": "add",
+      "text": "            stop_loss_pct=0.08,"
+    },
+    {
+      "op": "add",
+      "text": "            take_profit_pct=0.25"
+    },
+    {
+      "op": "add",
+      "text": "        )"
+    }
+  ],
+  "explanation": "策略在 601088.SH 上计算20日与60日均线，均线金叉时以50%目标仓位买入，并同时设置8%止损和25%止盈；死叉时清仓。",
+  "notes": [
+    "信号使用截至当前 bar 的历史数据，不包含未来数据；订单于下一根 bar 的开盘价成交。",
+    "已有持仓继续持有，止损和止盈参数随建仓订单提交。"
+  ],
+  "model": "MiniMax-M3.1-Flash",
+  "valid": true,
+  "error": null,
+  "manifest": {
+    "apiVersion": 2,
+    "codeHash": "39e42acb84221ddd256576d91cf6ed31cacb9d1eef917662728a8407f246f426",
+    "strategyType": "cta",
+    "primaryFrequency": "1d",
+    "drivingFrequency": "1d",
+    "frequencies": [
+      "1d"
+    ],
+    "markets": [
+      "CNStock"
+    ],
+    "universe": {
+      "kind": "static",
+      "reference": "",
+      "instruments": [
+        {
+          "market": "CNStock",
+          "symbol": "601088.SH",
+          "exchange_id": "",
+          "market_type": "",
+          "instrument_id": "601088.SH"
+        }
+      ]
+    },
+    "subscriptions": [
+      {
+        "instruments": [
+          {
+            "market": "CNStock",
+            "symbol": "601088.SH",
+            "exchange_id": "",
+            "market_type": "",
+            "instrument_id": "601088.SH"
+          }
+        ],
+        "universeReference": "",
+        "frequency": "1d",
+        "fields": [
+          "open",
+          "high",
+          "low",
+          "close",
+          "volume"
+        ]
+      }
+    ],
+    "schedules": [],
+    "benchmark": {
+      "market": "CNStock",
+      "symbol": "601088.SH",
+      "exchange_id": "",
+      "market_type": "",
+      "instrument_id": "601088.SH"
+    },
+    "handlers": [
+      "initialize",
+      "handle_data"
+    ],
+    "factorDependencies": [],
+    "fundamentalDependencies": [],
+    "warmupBars": 65,
+    "leverageAllowed": false,
+    "maxLeverage": 1.0,
+    "directionMode": "long_only",
+    "metadata": {}
+  },
+  "attempts": 1,
+  "_elapsedSeconds": 84.2
+}

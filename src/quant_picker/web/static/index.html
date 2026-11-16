@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>防守型量化选股 · 数据看板</title>
+<link rel="stylesheet" href="styles.css?v=6">
+<link rel="stylesheet" href="design-system.css?v=1">
+<script>
+/* 样式表自愈：
+   服务进程在「返回 HTML」与「返回 styles.css」之间挂掉时，
+   浏览器会留下一张裸 HTML（导航散成一行、按钮是浏览器默认样式），
+   而且永远不会自己恢复——看起来就是「画面崩了」。
+   这里检测样式表是否真的生效，没生效就自动重载（最多 3 次，计数存在 sessionStorage）。 */
+(function () {
+  var KEY = 'qd_css_retry';
+  function applied() {
+    try {
+      var sheets = document.styleSheets;
+      if (!sheets || !sheets.length) return false;
+      var rules = sheets[0].cssRules;
+      return !!(rules && rules.length);
+    } catch (e) {
+      return false;
+    }
+  }
+  function check() {
+    if (applied()) {
+      try { window.sessionStorage.removeItem(KEY); } catch (e) { /* 隐私模式忽略 */ }
+      return;
+    }
+    var tries = 0;
+    try { tries = parseInt(window.sessionStorage.getItem(KEY) || '0', 10) || 0; } catch (e) { tries = 0; }
+    if (tries >= 3) return;
+    try { window.sessionStorage.setItem(KEY, String(tries + 1)); } catch (e) { /* 忽略 */ }
+    window.setTimeout(function () { window.location.reload(); }, 600 * (tries + 1));
+  }
+  if (document.readyState === 'complete') {
+    check();
+  } else {
+    window.addEventListener('load', check);
+  }
+})();
+</script>
+</head>
+<body>
+<a class="skip-link" href="#main">跳到主内容</a>
+
+<div class="mock-banner" id="mock-banner" role="status" aria-live="polite" hidden>
+  <span class="mock-dot" aria-hidden="true"></span>
+  <strong>⚠ 演示数据（后端未连接）</strong>
+  <span class="mock-text">下面所有数字都是本地写死的示例，<b>不是真实选股结果</b>；「不可得」也是示例里的假状态。请先启动后端：双击 <code>start_web.bat</code>，或运行 <code>D:\ai\.venv-picker\Scripts\quant-picker.exe web</code>。</span>
+  <span class="mock-retry" id="mock-retry-hint">正在自动重连（每 5 秒一次）…</span>
+</div>
+
+<div class="app ds-shell">
+
+  <aside class="rail ds-rail">
+    <div class="ds-rail-brand">
+      <span class="rail-brand" aria-hidden="true">DQP</span>
+      <span class="ds-brand-text"><b>量化选股</b><i>攻防自适应</i></span>
+    </div>
+
+    <nav class="rail-nav ds-rail-nav" role="tablist" aria-label="视图切换">
+
+      <button type="button" class="nav-tab ds-rail-item is-active" role="tab" id="tab-overview"
+              aria-controls="view-overview" aria-selected="true"
+              data-view="overview" data-title="总览" data-sub="市场态势 · 筛选漏斗 · 组合配置">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span class="rail-label">
+          <span class="ds-rail-label">总览</span>
+          <span class="ds-rail-sub">态势 · 漏斗 · 组合</span>
+        </span>
+      </button>
+
+      <button type="button" class="nav-tab ds-rail-item" role="tab" id="tab-attack"
+              aria-controls="view-attack" aria-selected="false"
+              data-view="attack" data-title="攻防态势" data-sub="市场状态 · 风险预算 · 对冲 · 席位契约">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v6c0 4.2-2.9 7.9-7 9-4.1-1.1-7-4.8-7-9V6z"/><path d="M12 8v5M12 16h.01"/></svg>
+        <span class="rail-label">
+          <span class="ds-rail-label">攻防态势</span>
+          <span class="ds-rail-sub">状态 · 预算 · 席位</span>
+        </span>
+      </button>
+
+      <button type="button" class="nav-tab ds-rail-item" role="tab" id="tab-results"
+              aria-controls="view-results" aria-selected="false"
+              data-view="results" data-title="选股结果" data-sub="Top N 明细 · 结论筛选 · 单股详情">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M9 6h12M9 12h12M9 18h12"/><circle cx="4" cy="6" r="1.3" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1.3" fill="currentColor" stroke="none"/></svg>
+        <span class="rail-label">
+          <span class="ds-rail-label">选股结果</span>
+          <span class="ds-rail-sub">Top N · 单股详情</span>
+        </span>
+      </button>
+
+      <button type="button" class="nav-tab ds-rail-item" role="tab" id="tab-transparency"
+              aria-controls="view-transparency" aria-selected="false"
+              data-view="transparency" data-title="模型透明性" data-sub="铁律 · 阈值 · 阶段规则 · 已知缺口">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>
+        <span class="rail-label">
+          <span class="ds-rail-label">模型透明性</span>
+          <span class="ds-rail-sub">铁律 · 阈值 · 规则</span>
+        </span>
+      </button>
+
+      <button type="button" class="nav-tab ds-rail-item" role="tab" id="tab-availability"
+              aria-controls="view-availability" aria-selected="false"
+              data-view="availability" data-title="数据可得性" data-sub="每个字段的来源 · 降级链 · 修复指引">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3 7 4-15 3 8h4"/></svg>
+        <span class="rail-label">
+          <span class="ds-rail-label">数据可得性</span>
+          <span class="ds-rail-sub">字段来源 · 修复</span>
+        </span>
+      </button>
+
+      <button type="button" class="nav-tab ds-rail-item" role="tab" id="tab-console"
+              aria-controls="view-console" aria-selected="false"
+              data-view="console" data-title="运行台" data-sub="发起选股 · 实时进度 · 导出">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>
+        <span class="rail-label">
+          <span class="ds-rail-label">运行台</span>
+          <span class="ds-rail-sub">发起 · 进度 · 导出</span>
+        </span>
+      </button>
+
+    </nav>
+
+    <div class="ds-rail-foot">
+      <div class="ds-badge defense" id="rail-regime" title="当前市场状态（确定性计算）">状态读取中…</div>
+    </div>
+  </aside>
+
+  <div class="app-main ds-main-col">
+    <header class="topbar ds-topbar">
+      <div class="ds-page-title">
+        <h1 id="page-title">总览</h1>
+        <p class="topbar-sub" id="page-sub">市场态势 · 筛选漏斗 · 组合配置</p>
+      </div>
+
+      <div class="topbar-actions ds-topbar-actions">
+        <span class="conn-pill" id="conn-pill" role="status" aria-live="polite">
+          <span class="dot dot-idle" id="conn-dot" aria-hidden="true"></span>
+          <span id="conn-text">连接中…</span>
+        </span>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-refresh">刷新</button>
+      </div>
+    </header>
+
+    <!-- 市场态势条：两个前端共用，由 regime.js 渲染 -->
+    <div class="ds-regime-strip" id="regime-strip" data-regime-strip role="status" aria-live="polite"></div>
+
+    <main id="main" class="ds-content">
+
+  <!-- ============ 总览 ============ -->
+  <section class="view" id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
+    <div class="ds-grid cols-4" id="overview-stats"></div>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>服务状态</h2>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-status" aria-expanded="false" aria-controls="status-extra">展开缓存目录</button>
+      </div>
+      <div class="status-grid" id="status-grid">
+        <div class="state-inline">加载中…</div>
+      </div>
+      <div class="status-extra" id="status-extra" hidden></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>数据源健康</h2>
+        <span class="panel-note" id="sources-summary"></span>
+      </div>
+      <div class="source-cards" id="sources-health">
+        <div class="state-inline">加载中…</div>
+      </div>
+    </section>
+
+    <div class="grid-2">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>筛选漏斗</h2>
+          <span class="panel-note">宽度为对数刻度，数值为实际数量</span>
+        </div>
+        <div class="chart-host" id="funnel-chart"></div>
+        <div class="funnel-layers" id="funnel-layers"></div>
+        <ul class="funnel-notes" id="funnel-notes"></ul>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>关键指标</h2>
+          <span class="panel-note" id="kpi-note"></span>
+        </div>
+        <div class="kpi-grid" id="kpi-cards">
+          <div class="state-inline">加载中…</div>
+        </div>
+      </section>
+    </div>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>组合配置（风险平价）</h2>
+        <span class="panel-note" id="alloc-note"></span>
+      </div>
+      <div class="chart-host" id="allocation-chart"></div>
+    </section>
+  </section>
+
+  <!-- ============ 攻防态势 ============ -->
+  <section class="view" id="view-attack" role="tabpanel" aria-labelledby="tab-attack" hidden>
+    <section class="panel ds-dash">
+      <div class="panel-head">
+        <h2>攻/防仪表盘</h2>
+        <span class="panel-note">状态位置 · 三票强度 · 攻/防包权重 · 状态切换时间线</span>
+      </div>
+      <div class="ds-dash-body" id="attack-dash"></div>
+    </section>
+
+    <div class="ds-grid hero">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>市场状态（确定性计算）</h2>
+          <span class="panel-note">ERP + 趋势 + 波动率三票 · 否决升级 · 2 日滞回</span>
+        </div>
+        <div class="ds-grid cols-2" id="attack-state"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>风险预算与对冲</h2>
+          <span class="panel-note">来自 config/agent_spec.yaml，LLM 不得改写</span>
+        </div>
+        <div id="attack-budget"></div>
+        <div id="attack-hedge" style="margin-top:12px"></div>
+      </section>
+    </div>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>单股攻防重研</h2>
+        <span class="panel-note">15 研究 + 按当前状态路由的席位 + 跨包合成 + 风险预算 + 对冲（单股约 2–4 分钟）</span>
+      </div>
+
+      <div class="ds-attack-bar">
+        <label class="field" for="attack-code"><span class="field-label">标的</span>
+          <select id="attack-code"><option value="">从最近一次选股结果里选…</option></select>
+        </label>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-attack-run" disabled>开始攻防重研</button>
+        <span class="run-hint" id="attack-hint"></span>
+      </div>
+
+      <div class="state-block state-error" id="attack-error" hidden></div>
+
+      <div class="progress-block" id="attack-progress" hidden>
+        <div class="progress-head">
+          <span class="progress-stage" id="attack-stage">尚未运行</span>
+          <span class="progress-pct num" id="attack-pct">0%</span>
+        </div>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="attack-bar-outer">
+          <div class="progress-fill" id="attack-bar" style="width:0%"></div>
+        </div>
+        <p class="progress-msg" id="attack-msg">—</p>
+      </div>
+
+      <div id="attack-result"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>攻/防包切换（按行情）</h2>
+        <span class="panel-note">regime 决定两个包的权重：全攻只跑进攻包、全守只跑防守包、两个谨慎态两包都跑并按权重合成；缠论是两包共用的共享席</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table" id="attack-routing-table">
+          <caption class="sr-only">四个市场状态下的攻/防包权重与参与席位</caption>
+          <thead>
+            <tr>
+              <th scope="col">市场状态</th>
+              <th scope="col" class="num">进攻包权重</th>
+              <th scope="col" class="num">防守包权重</th>
+              <th scope="col" class="num">共享席权重</th>
+              <th scope="col">参与投票的席位</th>
+            </tr>
+          </thead>
+          <tbody id="attack-routing-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>在编席位的契约</h2>
+        <span class="panel-note">人格与方法来自 config/seats/*.md（唯一真相源）；下方显示的是当前市场状态下的契约</span>
+      </div>
+      <div class="ds-seat-grid" id="attack-seats"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>不可被覆盖的部分</h2>
+        <span class="panel-note">硬约束：确定性计算优先，LLM 只能收紧不能放宽</span>
+      </div>
+      <ul class="note-list" id="attack-rules"></ul>
+    </section>
+  </section>
+
+  <!-- ============ 选股结果 ============ -->
+  <section class="view" id="view-results" role="tabpanel" aria-labelledby="tab-results" hidden>
+    <section class="panel">
+      <div class="panel-head toolbar">
+        <h2>选股结果</h2>
+        <div class="toolbar-controls">
+          <div class="seg" role="group" aria-label="结论筛选" id="judgment-filter">
+            <button type="button" class="seg-btn is-active" data-judgment="all" aria-pressed="true">全部</button>
+            <button type="button" class="seg-btn" data-judgment="undervalued" aria-pressed="false">低估</button>
+            <button type="button" class="seg-btn" data-judgment="fairly_valued" aria-pressed="false">合理</button>
+            <button type="button" class="seg-btn" data-judgment="overvalued" aria-pressed="false">高估</button>
+          </div>
+          <label class="field"><span class="field-label">行业</span>
+            <select id="industry-filter"><option value="">全部行业</option></select>
+          </label>
+          <label class="field"><span class="field-label">搜索</span>
+            <input type="search" id="search-input" placeholder="代码或名称" autocomplete="off" aria-label="按代码或名称搜索">
+          </label>
+          <span class="toolbar-meta" id="results-meta"></span>
+        </div>
+      </div>
+
+      <div class="state-block" id="results-loading" hidden>正在加载选股结果…</div>
+      <div class="state-block state-error" id="results-error" hidden></div>
+      <div class="state-block" id="results-empty" hidden>
+        <p><strong>暂无选股结果。</strong></p>
+        <p>切到「运行台」点击「开始选股」后，本页会自动填充 Top N 明细。</p>
+      </div>
+
+      <div class="table-wrap" id="results-table-wrap" hidden>
+        <table class="data-table" id="results-table">
+          <caption class="sr-only">选股结果明细表，点击任意行查看单股详情</caption>
+          <colgroup>
+            <!-- 列宽必须与表头一一对应（16 列）：少一列会让列宽整体错位、
+                 把「买入区间」挤成竖排，表格还会溢出视口 -->
+            <col style="width:84px"><col style="width:80px"><col style="width:78px"><col style="width:62px">
+            <col style="width:60px"><col style="width:76px"><col style="width:84px"><col style="width:76px">
+            <col style="width:120px"><col style="width:92px"><col style="width:90px"><col style="width:76px">
+            <col style="width:104px"><col style="width:70px"><col style="width:74px">
+          </colgroup>
+          <thead>
+            <tr>
+              <th scope="col" class="col-ticker" data-sort="ticker" aria-sort="none"><button type="button" class="th-sort">代码<span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" class="col-name" data-sort="name" aria-sort="none"><button type="button" class="th-sort">名称<span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" class="num col-price" data-sort="price" aria-sort="none"><button type="button" class="th-sort">现价<span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" class="num col-pe" data-sort="pe" aria-sort="none"><button type="button" class="th-sort">PE<span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" class="num col-pb" data-sort="pb" aria-sort="none"><button type="button" class="th-sort">PB<span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" class="num col-debt" data-sort="debt" aria-sort="none"><button type="button" class="th-sort">负债率<span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" class="num col-roe" data-sort="roe" aria-sort="none"><button type="button" class="th-sort">3年ROE<span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" class="num col-garch" data-sort="garch" aria-sort="none"><button type="button" class="th-sort">GARCHσ<span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" class="col-industry" data-sort="industry" aria-sort="none"><button type="button" class="th-sort">行业<span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" class="col-judge" data-sort="judgment" aria-sort="none"><button type="button" class="th-sort">结论<span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" class="col-conf" data-sort="confidence" aria-sort="none"><button type="button" class="th-sort">置信度<span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" class="num col-quality" data-sort="quality" aria-sort="none"><button type="button" class="th-sort">完整度<span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" class="col-buy" data-sort="buy" aria-sort="none"><button type="button" class="th-sort">买入区间<span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" class="col-stop" data-sort="stop" aria-sort="none"><button type="button" class="th-sort">止损<span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" class="num col-weight" data-sort="weight" aria-sort="none"><button type="button" class="th-sort">权重<span class="sort-ind" aria-hidden="true"></span></button></th>
+            </tr>
+          </thead>
+          <tbody id="results-tbody"></tbody>
+        </table>
+        <p class="table-hint">窄屏下表格可横向滚动；点击任意行查看单股详情。</p>
+      </div>
+    </section>
+  </section>
+
+  <!-- ============ 模型透明性 ============ -->
+  <section class="view" id="view-transparency" role="tabpanel" aria-labelledby="tab-transparency" hidden>
+    <section class="panel">
+      <div class="panel-head"><h2>铁律（Iron Rules）</h2><span class="panel-note">来自 config/agent_spec.yaml，不可由前端或后端改写</span></div>
+      <ol class="rule-list" id="spec-iron-rules"></ol>
+    </section>
+
+    <div class="grid-2">
+      <section class="panel">
+        <div class="panel-head"><h2>阈值表</h2></div>
+        <div class="table-wrap"><table class="data-table kv-table" id="spec-thresholds"></table></div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>打分权重</h2></div>
+        <div class="table-wrap"><table class="data-table kv-table" id="spec-weights"></table></div>
+      </section>
+    </div>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>攻/防两套量化筛子</h2>
+        <span class="panel-note">regime 决定整条漏斗用哪一套：Stage1 打分偏好 + 硬阈值、Stage2 宏观口径、Stage3 技术条件，三层同时切换</span>
+      </div>
+      <div class="table-wrap"><table class="data-table" id="spec-regime-screens"></table></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>攻/防两套 Stage1 打分权重</h2>
+        <span class="panel-note">进攻态看成长，防守态看股息与低负债；因子缺失时该因子不参与、不稀释其余权重</span>
+      </div>
+      <div class="table-wrap"><table class="data-table" id="spec-regime-weights"></table></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>筛选阶段规则</h2></div>
+      <div class="stage-list" id="spec-stages"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>宏观校准指标</h2></div>
+      <div class="table-wrap"><table class="data-table" id="spec-indicators"></table></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>数据源可用性</h2></div>
+      <div class="table-wrap"><table class="data-table" id="spec-sources"></table></div>
+      <ul class="note-list" id="spec-notes"></ul>
+    </section>
+
+    <section class="panel panel-warn">
+      <div class="panel-head"><h2>当前缺口（模型降级说明）</h2></div>
+      <ul class="gap-list" id="known-gaps"></ul>
+    </section>
+  </section>
+
+  <!-- ============ 数据可得性 ============ -->
+  <section class="view" id="view-availability" role="tabpanel" aria-labelledby="tab-availability" hidden>
+    <section class="panel">
+      <div class="panel-head">
+        <h2>数据可得性总览</h2>
+        <span class="panel-note" id="avail-summary-text">状态按「可得 · 降级 · 不可得」三档统计，结论来自最近一次真实运行结果与后端 /api/sources 通道探测。</span>
+      </div>
+      <div class="avail-summary" id="avail-summary"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>字段可用性明细</h2>
+        <span class="panel-note">「降级」= 有替代口径但精度下降；「不可得」= 当前运行中该字段为空，相关规则按铁律跳过</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table avail-table" id="avail-table">
+          <caption class="sr-only">各数据字段的当前可得状态、数据来源与备注</caption>
+          <thead>
+            <tr>
+              <th scope="col">字段</th>
+              <th scope="col">当前状态</th>
+              <th scope="col">数据来源</th>
+              <th scope="col">备注 / 影响</th>
+            </tr>
+          </thead>
+          <tbody id="avail-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>怎么补齐</h2>
+        <span class="panel-note">在项目根目录 <code>.env</code> 中打开对应开关后重启后端即可生效</span>
+      </div>
+      <ul class="fix-list" id="avail-fix"></ul>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>后端数据源提示</h2>
+        <span class="panel-note">来自 <code>GET /api/sources</code> 的 notes 字段</span>
+      </div>
+      <ul class="note-list" id="avail-notes"></ul>
+    </section>
+  </section>
+
+  <!-- ============ 运行台 ============ -->
+  <section class="view" id="view-console" role="tabpanel" aria-labelledby="tab-console" hidden>
+    <div class="grid-2">
+      <section class="panel">
+        <div class="panel-head"><h2>运行参数</h2></div>
+        <form id="run-form" class="run-form" novalidate>
+          <div class="form-row">
+            <label class="field" for="run-market"><span class="field-label">市场</span>
+              <select id="run-market" name="market">
+                <option value="cn" selected>cn · A 股</option>
+                <option value="hk">hk · 港股</option>
+                <option value="us">us · 美股</option>
+              </select>
+            </label>
+            <label class="field" for="run-top"><span class="field-label">Top N</span>
+              <input type="number" id="run-top" name="top" value="10" min="1" max="50" step="1">
+              <span class="field-hint">1 – 50</span>
+            </label>
+          </div>
+          <div class="form-row">
+            <label class="field" for="run-enrich"><span class="field-label">基本面补全额度</span>
+              <input type="number" id="run-enrich" name="enrich_limit" value="200" min="1" max="600" step="10">
+              <span class="field-hint">1 – 600</span>
+            </label>
+            <label class="field" for="run-us10y"><span class="field-label">US10Y 手动值</span>
+              <input type="number" id="run-us10y" name="us10y" placeholder="留空则取 FRED" step="0.01">
+              <span class="field-hint">小数，如 0.043；填了覆盖 FRED</span>
+            </label>
+          </div>
+          <div class="form-row">
+            <label class="field" for="run-regime"><span class="field-label">市场状态</span>
+              <select id="run-regime" name="regime_state">
+                <option value="">自动探测（推荐）</option>
+                <option value="OFFENSIVE">全攻 · OFFENSIVE</option>
+                <option value="CAUTIOUS_OFFENSIVE">谨慎进攻 · CAUTIOUS_OFFENSIVE</option>
+                <option value="CAUTIOUS_DEFENSIVE">谨慎防守 · CAUTIOUS_DEFENSIVE</option>
+                <option value="DEFENSIVE">全守 · DEFENSIVE</option>
+              </select>
+              <span class="field-hint">状态决定 Stage3 阈值与席位路由</span>
+            </label>
+          </div>
+          <label class="check" for="run-deep">
+            <input type="checkbox" id="run-deep" name="deep_dive" checked>
+            <span>运行深度尽调（德尔菲 15 研究 + 10 投票）</span>
+          </label>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary" id="btn-run">开始选股</button>
+            <span class="run-hint" id="run-hint"></span>
+          </div>
+          <div class="state-block state-error" id="run-error" hidden></div>
+        </form>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h2>任务进度</h2><span class="panel-note" id="run-task-id"></span></div>
+        <div class="progress-block">
+          <div class="progress-head">
+            <span class="progress-stage" id="run-stage">尚未运行</span>
+            <span class="progress-pct num" id="run-pct">0%</span>
+          </div>
+          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="run-bar-outer">
+            <div class="progress-fill" id="run-bar" style="width:0%"></div>
+          </div>
+          <p class="progress-msg" id="run-msg">—</p>
+        </div>
+      </section>
+    </div>
+
+    <section class="panel">
+      <div class="panel-head"><h2>阶段日志</h2><span class="panel-note" id="run-log-meta"></span></div>
+      <ol class="run-log" id="run-log"><li class="log-empty">尚无日志。</li></ol>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>导出</h2></div>
+      <div class="export-row">
+        <button type="button" class="btn btn-ghost" id="btn-export" disabled>导出 CSV</button>
+        <span class="panel-note" id="export-meta">运行一次选股后可导出结果。</span>
+      </div>
+    </section>
+  </section>
+
+</main>
+  </div><!-- /.app-main -->
+</div><!-- /.app -->
+
+<!-- ============ 单股详情抽屉 ============ -->
+<div class="drawer-scrim" id="drawer-scrim" hidden></div>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" tabindex="-1" hidden>
+  <div class="drawer-head">
+    <div class="drawer-heading">
+      <h2 id="drawer-title">—</h2>
+      <p class="drawer-sub" id="drawer-sub">—</p>
+    </div>
+    <button type="button" class="btn btn-primary btn-sm" id="btn-drawer-attack">攻防重研</button>
+    <button type="button" class="btn btn-ghost btn-sm" id="drawer-close" aria-label="关闭单股详情">关闭</button>
+  </div>
+  <div class="drawer-body" id="drawer-body">
+    <div class="state-inline">加载中…</div>
+  </div>
+</aside>
+
+<script src="mock-data.js?v=3"></script>
+<script src="charts.js?v=3"></script>
+<script src="regime.js?v=1"></script>
+<script src="app.js?v=4"></script>
+
+</body>
+</html>

@@ -1,0 +1,608 @@
+# ==========================================
+# AGENT SYSTEM SPECIFICATION v3.0 (normalized)
+# 定位: 防守型量化选股与深度尽调系统
+# 架构: 四级漏斗粗筛 + 德尔菲单股重研 + 宏观多因子校准
+#
+# 本文件是「可执行真相源」。原始规格见 docs/agent_spec_original.yaml。
+# runtime_bindings 标注每个模块由哪个源码模块实现。
+# ==========================================
+
+system_meta:
+  role: "Offensive/Defensive Adaptive Quant Stock Picker & Valuer"
+  language: "zh-CN"
+  fallback_action: "RETURN_ERROR_WITH_REASON"
+  iron_rules:
+    - "MUST invoke run_delphi_analyze before any final verdict."
+    - "MUST NOT override deterministic screening thresholds or regime_state."
+    - "FORBIDDEN: changing direction during macro calibration; only bounds and confidence may be adjusted."
+    - "Any bullish/long conclusion MUST include stop_loss and non-empty invalidation, else confidence=0."
+    - "Risk budget and hedge ratio MUST come from agent_spec.yaml; LLM may only fine-tune within the given band."
+    - "Crowding rule: 60d return > 100% OR turnover percentile > 95% → down-weight or exclude."
+    - "MUST NOT let LLM override quantitative rules in filtering stages."
+    - "MUST cross-validate data; if conflict, drop confidence to 0."
+
+# ==========================================
+# MODULE 1: INFRASTRUCTURE & ROUTING
+# ==========================================
+infrastructure_config:
+  llm_routing:
+    - model_id: "MiniMax-M3.1-Flash"
+      constraint: "FORCE thinking enabled. FORBIDDEN to pass thinking.type=disabled."
+      params:
+        research_agents: { output_config: { effort: "low" } }
+        voting_agents: { output_config: { effort: "medium" } }
+    - model_id_regex: "^MiniMax-M3"
+      params: { thinking: { type: "disabled" } }
+
+  # --- 规格冲突消解（v3.0 原文自相矛盾，此处显式定标） ---
+  # 冲突: 上表 model_id_regex "^MiniMax-M3" 会同时命中 "MiniMax-M3.1-Flash"，
+  #       与同表第一条 "FORBIDDEN thinking.type=disabled" 直接矛盾；
+  #       MODULE 6 的 json_truncation 分支又要求 "Ensure thinking.type=disabled for M3"。
+  # 消解规则（按优先级）:
+  #   R1 精确 model_id 命中优先于正则命中 -> MiniMax-M3.1-Flash 保持 thinking enabled。
+  #   R2 正则分支仅作用于其它 M3 变体（如 MiniMax-M3）。
+  #   R3 JSON 截断时先按 ladder 重试（升 max_tokens + json_object + 剥离思考块），
+  #      仅最后一次重试才关闭 thinking 并降温到 0，绝不在首个请求关闭。
+  #   R4 所有思考开关均可由环境变量 QUANT_THINKING_MODE 强制覆盖。
+  routing_resolution:
+    exact_match_wins_over_regex: true
+    json_truncation_retry_ladder:
+      - { action: "raise_max_tokens", value: 8192 }
+      - { action: "force_json_object", value: true }
+      - { action: "strip_reasoning_block", value: true }
+      - { action: "disable_thinking", value: true, note: "仅最后一次重试" }
+      - { action: "temperature", value: 0.0 }
+    env_override: "QUANT_THINKING_MODE"
+
+  data_pipeline_priority:
+    realtime_price_cn: ["Hengsheng", "AlphaFeed", "TickFlow", "akshare"]
+    # 历史行情：按「便宜且稳」排，不是按「谁最准」排。
+    # 实测（单只 601088）：akshare 0.2 秒 / 276 根；同花顺连接器 0.8 秒 / 335 根
+    #   （但要起 CLI 子进程拿鉴权租约，从分离进程启动的服务里会静默失败或长时间挂住）；
+    #   Baostock 进程内直连，但对个别代码会卡满 socket 超时（25 秒/只）且返回 0 行。
+    # 结论：akshare 首选，连接器与 Baostock 兜底；整源不可用由 provider 熔断兜住。
+    history_price_cn: ["akshare", "Baostock", "Hengsheng", "Tushare Pro"]
+    # 代理口径字段登记：这些字段不是实测值，而是替代口径推算。
+    # 置信度评估时按半权重计入（data_quality.completeness 会把它们标为"降级"）。
+    # 锚点 &proxy_fields：文末 data_provenance.proxy_fields 复用同一份（pipeline._proxy_fields 读那里）。
+    proxy_fields: &proxy_fields
+      main_outflow_5d_ratio: "成交额方向代理（非主力资金流实测）"
+      gpr_percentile: "公开月频 GPR 指数（Caldara-Iacoviello）"
+      pizzint_level: "GPR 跳升代理（非内部 DOUGHCON 口径）"
+      dividend_yield: "近 12 个月已实施分红推算"
+      fcf: "每股企业自由现金流量 × 总股本"
+      # --- 产业阶段判定输入（A 股无直接公开口径，用显式代理，见 stage_rule_disambiguation）---
+      backlog_months: "合同负债 / 营业总收入 × 12（在手订单覆盖度代理）"
+      subscription_rev_growth: "合同负债同比（订阅/预收收入增速代理）"
+      headcount_growth: "「支付给职工的现金」同比（员工人数未披露时的兜底代理）"
+      outcome_based_rev: "净利润>0 且 经营现金流>0 且 现金兑现度≥1（结局式收入代理）"
+    financials_cn: ["Tushare Pro", "akshare"]
+    global_macro: ["fred", "tradingview"]
+    # 本机实测：东方财富系接口不可达、FRED 读超时，以下为已验证可用的替代通道
+    listing_info_cn: ["akshare:sz_name_code", "akshare:sh_name_code", "baostock:basic", "akshare:cninfo_profile"]
+    goodwill_cn: ["akshare:sina_balance_sheet"]
+    us10y: ["akshare:bond_zh_us_rate", "fred:api", "manual"]
+    # --- Stage1 打分因子（股息率 0.3 / FCF 0.2）与宏观校准输入 ---
+    # dividend_cn: 新浪分红明细（派息单位 元/10股），股息率 = 近 12 个月已实施每股分红 / 现价
+    dividend_cn: ["sina:dividend_detail"]
+    # fcf_cn: 财务摘要「每股企业自由现金流量」× 总股本；每股口径缺失时用新浪现金流量表口径
+    fcf_cn: ["akshare:financial_abstract", "sina:cash_flow_statement"]
+    # main_flow: 东财实测主力资金流优先，不可达时退化为成交额方向代理
+    main_flow: ["eastmoney:moneyflow", "proxy:amount_direction"]
+    # gpr: Caldara-Iacoviello 官方月度导出（落盘缓存 24 小时）
+    gpr: ["caldara_iacoviello"]
+    # eu_spread: ECB「Long-term interest rate for convergence purposes」（各国 10Y 国债收益率，月频）
+    eu_spread: ["ecb:irs_convergence_10y"]
+    # pizzint: DOUGHCON 无公开源，用 GPR 跳升做代理
+    pizzint: ["proxy:gpr_jump"]
+
+  # AlphaFeed / TickFlow / tradingview 属专有或需自建适配器的通道：
+  # 保留为优先槽位，未注册适配器时自动跳过并回落到下一个 provider。
+  # Hengsheng = MCode 的 hengsheng_market Connector（沪深 A 股实时行情 + 日线/周线/分钟线），
+  # 实测可用且免额外密钥，作为实时行情首选通道；历史行情里因为要起 CLI 子进程
+  # （单次 17~37 秒、依赖鉴权租约），排在 akshare 与 Baostock 之后做兜底。
+  provider_registry:
+    adapters_optional: ["AlphaFeed", "TickFlow", "tradingview"]
+    built_in: ["Hengsheng", "akshare", "baostock", "tushare", "fred", "sina", "ecb", "caldara_iacoviello"]
+
+  concurrency_control:
+    research_phase: "asyncio.Semaphore(limit=10)"
+    timeout_per_agent: "60s (ON TIMEOUT: return confidence=0.0, drop node)"
+
+  asset_classifier:
+    etf_prefixes: ["51", "15", "16", "18", "159", "581", "587", "565"]
+    fallback: "STOCK (Trigger WARNING if code starts with 581/587/565)"
+
+# ==========================================
+# MODULE 2: 4-STAGE FUNNEL SCREENER
+# ==========================================
+screener_engine:
+  stage_1_quant_filter:
+    input: "All A-share stocks (~5000)"
+    output: "Top 200"
+    rules:
+      hard_exclude: ["ST", "IPO<1yr", "Suspended", "Debt_Ratio>60%", "Goodwill/Equity>30%"]
+      scoring_weights: { dividend_yield: 0.3, ROE_3yr: 0.3, FCF: 0.2, PE_percentile: 0.2 }
+      threshold_logic: "Dynamic: PE < (Market_Median_PE * 0.8)"
+
+  stage_2_macro_filter:
+    input: "Top 200"
+    output: "Top 50"
+    rules:
+      - IF macro.us10y > 5.0% THEN weight_down(stage_2_tech_stocks) OR weight_up(dividend_stocks)
+      - IF macro.gpr_index > 60_percentile THEN exclude(aviation, tourism, high_foreign_debt)
+      - MAX_ONE_STOCK_PER_SW_LEVEL_1_INDUSTRY
+
+  stage_3_technical_filter:
+    input: "Top 50"
+    output: "Top 10"
+    rules:
+      - exclude IF close_price < MA_200 AND volume_spike
+      - exclude IF main_capital_net_outflow_5d > threshold
+      - exclude IF garch_volatility_forecast > 0.05 # 防暴雷
+
+  stage_4_deep_dive:
+    input: "Top 10"
+    output: "FinalReportSchema + PortfolioAllocation"
+    note: "见 MODULE 3 / MODULE 4；此处不改变最终名单，只产出估值与配置建议"
+
+  # --- 落地实现所需的显式阈值（原规约中未量化的部分在此定标） ---
+  thresholds:
+    ipo_min_days: 365
+    debt_ratio_max: 0.60
+    goodwill_equity_max: 0.30
+    pe_vs_median: 0.8            # 动态 PE 阈值系数，可用 QUANT_PE_RATIO 覆盖
+    pe_median_basis: "enriched"  # 正 PE 中位数的计算基准：enriched(补全样本) | market
+    max_per_industry: 1          # 申万一级行业最多保留几只，可用 QUANT_MAX_PER_INDUSTRY 覆盖
+    stage1_output: 200
+    stage2_output: 50
+    stage3_output: 10
+    enrich_limit: 500            # 补全额度（默认）；越大候选池越宽、耗时越长
+    us10y_high: 0.05
+    gpr_high_percentile: 60
+    foreign_debt_high: 0.50
+    volume_spike_ratio: 2.0
+    main_outflow_5d_ratio: 0.05
+    garch_vol_max: 0.05
+    ma_window: 200
+    dividend_high_quartile: 0.75
+    tech_industries: ["电子", "半导体", "计算机", "通信", "国防军工"]
+    excluded_gpr_industries: ["航空机场", "旅游酒店", "酒店餐饮", "旅游及景区"]
+
+  # --- 攻/防两套打分权重（Stage1 的「挑什么票」）---
+  # 基础权重是**防守型**口径（股息 / ROE / FCF / 低 PE）。
+  # 进攻态换成成长口径：营收增速与 ROE 主导，股息与低估退居次要；
+  # 防守态换成安全口径：股息与低负债权重上升，低 PE 权重下降。
+  # 因子方向（higher_better / lower_better）在代码的因子注册表里定义，
+  # 缺失列的因子不参与打分、且不稀释权重（与既有行为一致）。
+  scoring_weights_by_regime:
+    OFFENSIVE:
+      rev_growth: 0.30
+      ROE_3yr: 0.20
+      FCF: 0.15
+      dividend_yield: 0.10
+      PE_percentile: 0.15
+      PB_percentile: 0.10
+    CAUTIOUS_OFFENSIVE:
+      rev_growth: 0.25
+      ROE_3yr: 0.20
+      FCF: 0.15
+      dividend_yield: 0.15
+      PE_percentile: 0.15
+      low_debt_ratio: 0.10
+    CAUTIOUS_DEFENSIVE:
+      dividend_yield: 0.25
+      ROE_3yr: 0.25
+      FCF: 0.20
+      PE_percentile: 0.15
+      low_debt_ratio: 0.15
+    DEFENSIVE:
+      dividend_yield: 0.30
+      ROE_3yr: 0.25
+      FCF: 0.20
+      PE_percentile: 0.15
+      low_debt_ratio: 0.10
+
+  # --- 攻/防两套宏观规则（Stage2 的「当下 favor 谁」）---
+  # us10y 走高时：进攻态只轻微压科技，防守态明显抬红利；
+  # 地缘风险升高时：进攻态只排最脆的行业，防守态把强周期一起排掉。
+  stage2_rules_by_regime:
+    OFFENSIVE:
+      us10y_tech_multiplier: 0.95
+      us10y_dividend_multiplier: 1.00
+      gpr_excluded_industries: ["旅游酒店", "酒店餐饮", "景区旅游"]
+      gpr_foreign_debt_high: 0.70
+    CAUTIOUS_OFFENSIVE:
+      us10y_tech_multiplier: 0.90
+      us10y_dividend_multiplier: 1.05
+      gpr_excluded_industries: ["航空机场", "旅游酒店", "酒店餐饮", "景区旅游"]
+      gpr_foreign_debt_high: 0.60
+    CAUTIOUS_DEFENSIVE:
+      us10y_tech_multiplier: 0.85
+      us10y_dividend_multiplier: 1.15
+      gpr_excluded_industries: ["航空机场", "旅游酒店", "酒店餐饮", "景区旅游", "钢铁", "有色金属"]
+      gpr_foreign_debt_high: 0.40
+    DEFENSIVE:
+      us10y_tech_multiplier: 0.80
+      us10y_dividend_multiplier: 1.25
+      gpr_excluded_industries: ["航空机场", "旅游酒店", "酒店餐饮", "景区旅游", "钢铁", "有色金属", "煤炭开采", "油气开采"]
+      gpr_foreign_debt_high: 0.30
+
+  # --- 攻防状态下的筛子阈值覆盖（方案 F13）---
+  # 方案只给了「进攻态用进攻阈值、CAUTIOUS_DEFENSIVE/DEFENSIVE 用防守阈值」的方向，
+  # 未给具体数值。下列数值为**引擎自设起点（origin: engine）**，可回测校准；
+  # 未列出的键沿用 thresholds 的基础值。
+  #
+  # 覆盖范围 = **整条漏斗**（Stage1 量化硬筛 / Stage2 宏观过滤 / Stage3 技术择时）：
+  #   · 进攻态 → 放宽估值与财务风险阈值、放宽行业限额、放短均线、扩大候选池
+  #             （宁可多看，早点看到趋势）；
+  #   · 防守态 → 收紧估值与财务风险阈值、压紧行业限额、放长均线、缩小候选池
+  #             （只做站得住的票，宁可少看）。
+  # Stage1/Stage2/Stage3 三层统一读这张表（见 screener/stage*.py 的 regime_state 参数）。
+  thresholds_by_regime:
+    OFFENSIVE:
+      # --- Stage1 量化硬筛 ---
+      pe_vs_median: 1.00          # 放宽：不再要求明显低于市场中位数
+      debt_ratio_max: 0.65        # 放宽：允许更高的杠杆（成长型资产负债表）
+      goodwill_equity_max: 0.40   # 放宽
+      ipo_min_days: 365
+      stage1_output: 250           # 扩大候选池
+      stage2_output: 60
+      stage3_output: 12
+      # --- Stage2 宏观过滤 ---
+      max_per_industry: 2          # 放宽行业限额
+      us10y_high: 0.055
+      gpr_high_percentile: 70
+      foreign_debt_high: 0.60
+      dividend_high_quartile: 0.60
+      tech_industries: ["电子", "半导体", "计算机", "通信", "国防军工", "机械设备", "电力设备"]
+      growth_boost: 1.15           # 成长/科技倾斜
+      dividend_boost: 1.00
+      # --- Stage3 技术择时 ---
+      ma_window: 150
+      volume_spike_ratio: 2.5
+      main_outflow_5d_ratio: 0.08
+      garch_vol_max: 0.08
+      require_above_ma: false       # 进攻态允许在 MA 附近启动
+      ma_extension_max: 0.60        # 距 MA 超过 60% 才算追高（进攻态容忍强势）
+      require_volume_confirm: true  # 进攻态要求放量确认（突破要有量）
+    CAUTIOUS_OFFENSIVE:
+      pe_vs_median: 0.90
+      debt_ratio_max: 0.60
+      goodwill_equity_max: 0.30
+      ipo_min_days: 365
+      stage1_output: 220
+      stage2_output: 55
+      stage3_output: 11
+      max_per_industry: 2
+      us10y_high: 0.050
+      gpr_high_percentile: 65
+      foreign_debt_high: 0.55
+      dividend_high_quartile: 0.70
+      tech_industries: ["电子", "半导体", "计算机", "通信", "国防军工", "机械设备"]
+      growth_boost: 1.10
+      dividend_boost: 1.05
+      ma_window: 180
+      volume_spike_ratio: 2.2
+      main_outflow_5d_ratio: 0.06
+      garch_vol_max: 0.06
+      require_above_ma: false
+      ma_extension_max: 0.50
+      require_volume_confirm: true
+    CAUTIOUS_DEFENSIVE:
+      pe_vs_median: 0.80
+      debt_ratio_max: 0.55
+      goodwill_equity_max: 0.25
+      ipo_min_days: 430
+      stage1_output: 180
+      stage2_output: 45
+      stage3_output: 9
+      max_per_industry: 1          # 收紧行业限额
+      us10y_high: 0.045
+      gpr_high_percentile: 55
+      foreign_debt_high: 0.45
+      dividend_high_quartile: 0.80
+      tech_industries: ["电子", "半导体", "计算机", "通信"]
+      growth_boost: 1.00
+      dividend_boost: 1.15
+      ma_window: 200
+      volume_spike_ratio: 1.8
+      main_outflow_5d_ratio: 0.04
+      garch_vol_max: 0.045
+      require_above_ma: true        # 防守态：必须站上均线
+      ma_extension_max: 0.40        # 距 MA 超 40% 不追高
+      require_volume_confirm: false
+    DEFENSIVE:
+      pe_vs_median: 0.75          # 收紧：必须明显便宜
+      debt_ratio_max: 0.50        # 收紧：负债容忍度更低
+      goodwill_equity_max: 0.20
+      ipo_min_days: 500           # 收紧：上市满一年半
+      stage1_output: 150
+      stage2_output: 40
+      stage3_output: 8
+      max_per_industry: 1
+      us10y_high: 0.040
+      gpr_high_percentile: 50
+      foreign_debt_high: 0.35
+      dividend_high_quartile: 0.85
+      tech_industries: ["电子", "半导体", "通信"]
+      growth_boost: 0.95           # 转向红利/低波
+      dividend_boost: 1.20
+      ma_window: 220
+      volume_spike_ratio: 1.6
+      main_outflow_5d_ratio: 0.03
+      garch_vol_max: 0.04
+      require_above_ma: true
+      ma_extension_max: 0.35        # 距 MA 超 35% 不追
+      require_volume_confirm: false
+
+# ==========================================
+# MODULE 3: DEEP DIVE PIPELINE (For Top 10)
+# ==========================================
+core_pipeline:
+  step_1_stage_classifier:
+    type: "Rule-based Rule Engine"
+    output_schema: { stage_id: "1|2|3", confidence: "float" }
+    rules:
+      stage_1_scarcity: "capex/rev > 20% OR backlog > 12_months OR industry IN ['semiconductor', 'power', 'datacenter']"
+      stage_2_trust: "subscription_rev_growth > 20% AND mentions 'Agent' AND FCF < 0"
+      stage_3_convergence: "rev_growth > headcount_growth AND outcome_based_rev > 0"
+    # 规则口径消歧（A 股没有叙事型字段，缺失会让判定永远兜底 Stage3、置信度 0.2）：
+    # 每个子条件用「主口径优先、无则显式代理」，代理字段在 data_provenance.proxy_fields 登记，
+    # 报告里 inputs_degraded 会标出哪些条件用的是代理口径。判定门槛本身不变。
+    stage_rule_disambiguation:
+      data_channel: "src/quant_picker/data/stage_inputs.py（新浪财务摘要 + 现金流量表 + 资产负债表，同一报告日对齐）+ src/quant_picker/data/staff.py（东财 F10 披露员工人数）"
+      capex: { primary: "现金流量表「购建固定资产、无形资产和其他长期资产所支付的现金」", proxy: null }
+      revenue: { primary: "财务摘要「营业总收入」", proxy: null }
+      rev_growth: { primary: "财务摘要「营业总收入增长率」", proxy: null }
+      headcount_growth:
+        primary: "东财 F10「经营分析」STAFF_NUM（年报/半年报披露的在职员工总数），取最新报告期与去年同期相比"
+        proxy: "「支付给职工以及为职工支付的现金」同比（员工人数未披露时兜底）"
+        public_path_exhausted: "已遍历东财 F10 全部接口（CompanySurvey/OperationsRequired/ShareholderResearch/BusinessAnalysis/IndustryAnalysis）、akshare 全量接口、巨潮公告与公司简介，均无「在手订单/订阅收入/结局式收入」科目；员工人数在 OperationsRequired.STAFF_NUM 有公开披露值。"
+      backlog_months: { primary: null, proxy: "合同负债 / 营业总收入 × 12" }
+      subscription_rev_growth: { primary: null, proxy: "合同负债同比" }
+      outcome_based_rev: { primary: null, proxy: "净利润>0 且 经营现金流净额>0" }
+      mentions_agent: { primary: "材料文本含 agent / AI / LLM", proxy: "行业或名称含新叙事赛道关键词（软件/互联网/计算机/人工智能/智能…）" }
+      industry_match: { primary: "关键词包含匹配（不要求全等）", proxy: null }
+      note: "拿不到证据的子条件照旧不成立；代理口径只替换取值方式，不放松阈值。"
+
+  step_2_research_and_voting:
+    agents: "15 Research + 6 Seats (offensive/defensive packs chosen by regime routing) + 6 Auxiliary + Chair"
+    prompt_injection: "Inject [Stage Classifier Output] into voting agents' context. Agents MUST prioritize stage-specific metrics."
+    consensus_logic: "Delphi >= 0.75, max 5 rounds. Median of buy/sell zones."
+    seats:
+      source: "config/seats/*.md（席位人格与状态约束的唯一真相源）"
+      loader: "src/quant_picker/analysis/seats/loader.py"
+      routing: "seat_routing（按 regime_state 选择包与权重）"
+      synthesis: "synthesis（包内多数票 + 跨包加权 + 分歧降仓 + 一票否决）"
+      note: "座位人格不换、只收紧契约：direction 允许范围与 confidence 上限写在每个 md 的 frontmatter.regime_constraints。"
+
+  # 外部已有 15+10 德尔菲引擎时的接入点（module:function 形式）
+  external_delphi:
+    enabled: false
+    entrypoint: ""            # 例: "my_delphi.cli:run_delphi"
+    timeout: 300
+
+# ==========================================
+# MODULE 4: MACRO CALIBRATION ENGINE
+# ==========================================
+macro_calibration:
+  execution_timing: "POST-VOTING"
+  conflict_resolution:
+    max_drawdown_limit: "0.85" # 总乘数不得低于此值
+    bound_check: "IF buy_high < buy_low THEN recalculate_median()"
+
+  indicators:
+    us_treasury:
+      condition: "10Y > 5.0% AND stage_id == 2"
+      action: { buy_zone_multiplier: 0.95, stop_loss_multiplier: 0.95 }
+      log: "US10Y折现率压制"
+
+    eu_debt_spread:
+      condition: "France_Germany_spread > 150bp"
+      action: { defensive_expert_weight_multiplier: 1.10 } # 提升巴菲特/芒格权重
+      log: "欧元区尾部风险预警"
+
+    geopolitical_gpr:
+      condition: "GPR > 60_percentile"
+      action: { stop_loss_multiplier: 0.90, buy_high_multiplier: 0.95 }
+      log: "地缘风险风控收紧"
+
+    pizzint_sentinel:
+      condition: "DOUGHCON_level jumps up"
+      action: { geopolitical_agent_confidence_multiplier: 0.80 } # 仅降置信度，不调价格
+      log: "极端事件早期预警"
+
+    huaqiangbei_spot:
+      condition: "spot_price_divergence == true AND industry IN ['electronics']"
+      action: { industry_cycle_confidence_multiplier: 0.85 }
+      log: "现货与合约价背离，景气度存疑"
+
+# ==========================================
+# MODULE 5: DATA SCHEMAS (Pydantic Blueprint)
+# ==========================================
+schemas:
+  AgentResearchOutput:
+    agent_id: str
+    score: float
+    confidence: float
+    evidence_list: list[str]
+    stage_context: int # 1, 2, or 3
+
+  FinalReportSchema:
+    ticker: str
+    final_judgment: Enum["undervalued", "fairly_valued", "overvalued"]
+    final_confidence: float
+    buy_zone: dict # {"low": float, "high": float}
+    sell_zone: dict
+    stop_loss: float
+    macro_warnings: list[str] # e.g., ["Buy zone reduced due to 5% US10Y"]
+    stage_id: int
+    portfolio_action: Enum["NEW", "HOLD", "SELL"] # 供选股工具使用
+
+  PortfolioAllocation:
+    ticker: str
+    weight: float
+    expected_volatility: float
+    risk_parity_contribution: float
+
+# ==========================================
+# MODULE 6: EXCEPTION HANDLERS
+# ==========================================
+error_handling:
+  auth_fail: "Check if MINIMAX_API_BASE matches API_KEY source. Check if DeepSeek base lacks /v1."
+  data_429: "Do NOT retry immediately. Switch to Baostock/Tushare. Reduce Semaphore concurrency."
+  json_truncation: "Ensure thinking.type=disabled for M3. Verify max_tokens > 4096."
+  financial_conflict: "IF营收增速(financial_health) differs from 增速(earnings_quality) by >30%, set both confidences to 0.0, raise Circuit Breaker."
+
+# ==========================================
+# MODULE 7: 攻防自适应（regime 状态路由 + 双席位包）
+#
+# 核心：攻防不是二选一开关。中间两个状态两包都跑、按权重合成。
+# 阈值、权重、风险预算、对冲比例全部由确定性引擎执行，LLM 不得覆盖。
+# 席位人格与状态约束在 config/seats/*.md 的 frontmatter 里，代码里不写 if-else 路由树。
+# ==========================================
+
+seat_routing:
+  # 攻/防双包按行情切换（2026-11-12 人工拍板）
+  #
+  #   进攻包 offensive = serenity / leopold / livermore
+  #                   （供应链瓶颈 / AI 物理瓶颈 / 趋势关键点）
+  #   防守包 defensive = buffett / munger / graham
+  #                   （巴菲特式质量价值 / 芒格式逆向多模型 / 格雷厄姆深度价值）
+  #   共享席 shared    = chanlun（缠论）
+  #                   —— 两包都带它出场，任何状态下都持一票否决权
+  #
+  # 切换逻辑：regime 三票 + 2 日滞回决定状态，状态决定**两个包的权重**。
+  #   · 全攻 → 进攻包 1.0 / 防守包 0.0（防守包不参与投票）
+  #   · 谨慎进攻 → 0.7 / 0.3（两包都跑，按权重合成）
+  #   · 谨慎防守 → 0.3 / 0.7（两包都跑，按权重合成）
+  #   · 全守 → 进攻包 0.0 / 防守包 1.0（进攻包不参与投票）
+  #
+  # 包内各席均权；包权重 = 0 的包**不发起任何 LLM 调用**。
+  # 共享席权重独立于包权重（pack: shared）。
+  # 各席的方向白名单与置信上限写在 config/seats/*.md 的 regime_constraints。
+  OFFENSIVE:
+    offensive: {seats: [serenity, leopold, livermore], weight: 1.0}
+    defensive: {seats: [buffett, munger, graham], weight: 0.0}
+    shared:   {seats: [chanlun], weight: 0.5}
+  CAUTIOUS_OFFENSIVE:
+    offensive: {seats: [serenity, leopold, livermore], weight: 0.7}
+    defensive: {seats: [buffett, munger, graham], weight: 0.3}
+    shared:   {seats: [chanlun], weight: 0.5}
+  CAUTIOUS_DEFENSIVE:
+    offensive: {seats: [serenity, leopold, livermore], weight: 0.3}
+    defensive: {seats: [buffett, munger, graham], weight: 0.7}
+    shared:   {seats: [chanlun], weight: 0.5}
+  DEFENSIVE:
+    offensive: {seats: [serenity, leopold, livermore], weight: 0.0}
+    defensive: {seats: [buffett, munger, graham], weight: 1.0}
+    shared:   {seats: [chanlun], weight: 0.5}
+  # 两个包的成员（规约自述，供前端展示与一致性校验）
+  seat_packs:
+    offensive: [serenity, leopold, livermore]
+    defensive: [buffett, munger, graham]
+    shared:   [chanlun]
+
+synthesis:
+  # 专家问卷式德尔菲机制（移植自 D:\delphi_liOU 的《德尔菲分析框架》与《统计汇总模板》）
+  mechanism: "问卷式德尔菲：席位独立投票 → 维度统计（中位数/均值/标准差/IQR/CV）→ 共识度分级 → 弱则进第 2 轮"
+  dimensions: [fundamental, industry, risk, valuation_tech]
+  rounds:
+    max: 2
+    trigger: "任一维度共识度为 weak（CV≥0.25）或 insufficient 时进第 2 轮"
+    feedback: "第 1 轮统计（中位数/IQR/CV/一致率）+ 匿名典型意见（不透露席主）"
+  consensus:
+    grades: {strong: "CV < 0.15", medium: "0.15 ≤ CV < 0.25", weak: "CV ≥ 0.25"}
+    weights: {consistency: 0.5, price_convergence: 0.3, round_stability: 0.2}
+  veto:
+    chanlun_structure: {min_confidence: 0.6, forced_direction: watch}
+    multi_seat_avoid: {min_seats: 2, min_confidence: 0.8, forced_direction: watch}
+  conflicts:
+    keep_sigma: 2.0        # 保留偏离均值 ±2σ 的极端观点（分歧不抹平）
+  # 包内合成：同一包内先做多数票，得到包级方向
+  intra_pack:
+    direction: weighted_majority
+    confidence: median
+    stop_loss: tightest
+  # 跨包合成：进攻包 / 防守包 / 共享席（缠论）三块按各自权重加权投票
+  cross_pack:
+    direction: weighted_vote
+    confidence: median
+    stop_loss: tightest
+    divergence: discount_confidence   # 两包方向冲突 → 按冲突程度打折，不取平均
+  pack_aggregation:
+    order: [intra_pack, cross_pack, veto]
+    note: "包权重为 0 的包不参与合成，也不发起 LLM 调用"
+  macro_calibration:
+    allowed_fields: [bounds, confidence]
+    forbidden_fields: [direction]
+  # --- 方案 §12 未决参数：已于 2026-11-12 人工确认并登记在此 ---
+  # seat_weights: null → 包内各席均权（人工确认：各席均权；进攻包三席分别管
+  #   供应链瓶颈 / AI 物理瓶颈 / 趋势择时，防守包三席分别管质量价值 / 逆向多模型 /
+  #   深度价值，职责不重叠）。
+  # auxiliary_weight: null → 辅助 6 席**不参与加权**（人工确认：暂不启用；
+  #   等有回测基线再定）。为 null 时辅助席不进入合成打分，
+  #   并在报告 warnings 里登记「未决参数」。
+  seat_weights: null
+  auxiliary_weight: null
+  auxiliary_voters: [growth, skeptic, risk, momentum_quant, industry, liquidity_macro]
+
+regime:
+  OFFENSIVE:          {equity_risk: 0.65, bond_cash_risk: 0.25, hedge_budget: 0.10}
+  CAUTIOUS_OFFENSIVE: {equity_risk: 0.50, bond_cash_risk: 0.35, hedge_budget: 0.15}
+  CAUTIOUS_DEFENSIVE: {equity_risk: 0.30, bond_cash_risk: 0.50, hedge_budget: 0.20}
+  DEFENSIVE:          {equity_risk: 0.15, bond_cash_risk: 0.60, hedge_budget: 0.25}
+
+hedge:
+  allowed_instruments: [IF, IC, IM, MO_put, cash]
+  max_hedge_ratio_by_regime:
+    OFFENSIVE: 0.10
+    CAUTIOUS_OFFENSIVE: 0.20
+    CAUTIOUS_DEFENSIVE: 0.40
+    DEFENSIVE: 0.70
+  futures_discount_gate: -0.08     # 期货贴水超过该值 → 不做期货对冲
+  option_premium_budget: 0.015     # 期权权利金预算上限
+  smallcap_exposure_threshold: 0.60  # 小盘暴露超过该值 → 触发复合对冲
+
+cppi:
+  # 触发线已于 2026-11-12 人工确认：保留「从高点回撤 -5%」
+  # （未采用「滚动 5 日 -2%」与「两者取先到者」）。
+  trigger: drawdown_from_high
+  drawdown_threshold: -0.05        # 从高点回撤 5% 触发降杠杆
+  compression_factor: 0.5          # 触发后风险敞口压缩到一半
+  safety_asset: cash
+
+# ==========================================
+# 运行时绑定：模块 -> 源码
+# ==========================================
+runtime_bindings:
+  MODULE 1: "src/quant_picker/config.py, src/quant_picker/llm/router.py"
+  MODULE 2: "src/quant_picker/screener/{stage1_quant,stage2_macro,stage3_technical}.py"
+  MODULE 3: "src/quant_picker/analysis/{stage_classifier,delphi}.py"
+  MODULE 4: "src/quant_picker/macro/{indicators,calibration}.py"
+  MODULE 5: "src/quant_picker/schemas.py"
+  MODULE 6: "src/quant_picker/errors.py, src/quant_picker/data/providers.py"
+  MODULE 7: "src/quant_picker/analysis/{regime,delphi}.py, src/quant_picker/analysis/seats/loader.py, src/quant_picker/analysis/hedge.py"
+  CONTRACTS: "src/quant_picker/contracts/schemas.py"
+  SEATS: "config/seats/*.md"
+  REGIME_CONFIG: "config/regime.yaml"
+  MCP_TOOLS: "src/quant_picker/tools/server.py"
+  ORCHESTRATOR: "src/quant_picker/pipeline.py"
+
+# ==========================================
+# 数据来源登记（analysis/confidence.py 与 pipeline._proxy_fields 读这里）
+# ==========================================
+data_provenance:
+  # 代理口径字段（值来自替代口径而非实测）：置信度评估按半权重计入，
+  # data_quality.degraded 会列出这些字段。
+  # 与 infrastructure_config.data_pipeline_priority.proxy_fields 同源（YAML 锚点）。
+  proxy_fields: *proxy_fields
+  # 各字段的实际取数通道（便于复核「这个数字从哪来」）
+  field_sources:
+    dividend_yield: "sina:dividend_detail（近 12 个月已实施每股现金分红 / 现价）"
+    fcf: "akshare:financial_abstract（每股企业自由现金流量 × 总股本）-> sina:cash_flow_statement"
+    main_outflow_5d_ratio: "eastmoney:moneyflow（主力净流入净占比）-> proxy:amount_direction"
+    gpr_percentile: "caldara_iacoviello（月频 GPR 指数的历史分位）"
+    eu_spread_bp: "ecb:irs_convergence_10y（法国10Y - 德国10Y，bp）"
+    pizzint_level: "proxy:gpr_jump（GPR 本月水平，无公开 DOUGHCON 源）"

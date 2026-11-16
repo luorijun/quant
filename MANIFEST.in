@@ -1,0 +1,25 @@
+include README.md
+include requirements.txt
+include pyproject.toml
+include setup.py
+include .env.example
+include .gitignore
+
+recursive-include config *.yaml *.md
+recursive-include docs *.yaml *.md
+recursive-include scripts *.py
+recursive-include tests *.py
+recursive-include src/quant_picker/config *.yaml *.md
+recursive-include src/quant_picker/web *.py
+recursive-include src/quant_picker/web/static *
+
+global-exclude *.py[cod]
+global-exclude __pycache__
+global-exclude .env
+global-exclude .env.local
+global-exclude cache/*
+global-exclude .pytest_cache/*
+prune cache
+prune reports
+prune dist
+prune build

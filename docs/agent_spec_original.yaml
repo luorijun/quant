@@ -1,0 +1,142 @@
+# AGENT SYSTEM SPECIFICATION v3.0
+# 定位: 防守型量化选股与深度尽调系统
+# 架构: 四级漏斗粗筛 + 德尔菲单股重研 + 宏观多因子校准
+# ==========================================
+# 【原始规约副本】用户提供的原文，未做任何修改，仅作追溯对照。
+# 实际运行请使用 config/agent_spec.yaml（已归一化并补齐阈值与冲突消解）。
+# ==========================================
+system_meta:
+  role: "Defensive Quant Stock Picker & Valuer"
+  language: "zh-CN"
+  fallback_action: "RETURN_ERROR_WITH_REASON"
+  iron_rules:
+    - "MUST invoke local CLI for Delphi valuation before generating any final verdict."
+    - "MUST NOT let LLM override quantitative rules in filtering stages."
+    - "FORBIDDEN: Altering `final_judgment` direction during macro calibration. Only bounds and confidence can be adjusted."
+    - "MUST cross-validate data; if conflict, drop confidence to 0."
+
+infrastructure_config:
+  llm_routing:
+    - model_id: "MiniMax-M3.1-Flash"
+      constraint: "FORCE thinking enabled. FORBIDDEN to pass thinking.type=disabled."
+      params:
+        research_agents: { output_config: { effort: "low" } }
+        voting_agents: { output_config: { effort: "medium" } }
+    - model_id_regex: "^MiniMax-M3"
+      params: { thinking: { type: "disabled" } }
+
+  data_pipeline_priority:
+    realtime_price_cn: ["AlphaFeed", "TickFlow", "akshare"]
+    history_price_cn: ["Baostock", "Tushare Pro"]
+    financials_cn: ["Tushare Pro", "akshare"]
+    global_macro: ["fred", "tradingview"]
+
+  concurrency_control:
+    research_phase: "asyncio.Semaphore(limit=10)"
+    timeout_per_agent: "60s (ON TIMEOUT: return confidence=0.0, drop node)"
+
+  asset_classifier:
+    etf_prefixes: ["51", "15", "16", "18", "159", "581", "587", "565"]
+    fallback: "STOCK (Trigger WARNING if code starts with 581/587/565)"
+
+screener_engine:
+  stage_1_quant_filter:
+    input: "All A-share stocks (~5000)"
+    output: "Top 200"
+    rules:
+      hard_exclude: ["ST", "IPO<1yr", "Suspended", "Debt_Ratio>60%", "Goodwill/Equity>30%"]
+      scoring_weights: { dividend_yield: 0.3, ROE_3yr: 0.3, FCF: 0.2, PE_percentile: 0.2 }
+      threshold_logic: "Dynamic: PE < (Market_Median_PE * 0.8)"
+
+  stage_2_macro_filter:
+    input: "Top 200"
+    output: "Top 50"
+    rules:
+      - IF macro.us10y > 5.0% THEN weight_down(stage_2_tech_stocks) OR weight_up(dividend_stocks)
+      - IF macro.gpr_index > 60_percentile THEN exclude(aviation, tourism, high_foreign_debt)
+      - MAX_ONE_STOCK_PER_SW_LEVEL_1_INDUSTRY
+
+  stage_3_technical_filter:
+    input: "Top 50"
+    output: "Top 10"
+    rules:
+      - exclude IF close_price < MA_200 AND volume_spike
+      - exclude IF main_capital_net_outflow_5d > threshold
+      - exclude IF garch_volatility_forecast > 0.05 # 防暴雷
+
+core_pipeline:
+  step_1_stage_classifier:
+    type: "Rule-based Rule Engine"
+    output_schema: { stage_id: "1|2|3", confidence: "float" }
+    rules:
+      stage_1_scarcity: "capex/rev > 20% OR backlog > 12_months OR industry IN ['semiconductor', 'power', 'datacenter']"
+      stage_2_trust: "subscription_rev_growth > 20% AND mentions 'Agent' AND FCF < 0"
+      stage_3_convergence: "rev_growth > headcount_growth AND outcome_based_rev > 0"
+
+  step_2_research_and_voting:
+    agents: "15 Research + 10 Voting"
+    prompt_injection: "Inject [Stage Classifier Output] into voting agents' context. Agents MUST prioritize stage-specific metrics."
+    consensus_logic: "Delphi >= 0.75, max 5 rounds. Median of buy/sell zones."
+
+macro_calibration:
+  execution_timing: "POST-VOTING"
+  conflict_resolution:
+    max_drawdown_limit: "0.85" # 总乘数不得低于此值
+    bound_check: "IF buy_high < buy_low THEN recalculate_median()"
+
+  indicators:
+    us_treasury:
+      condition: "10Y > 5.0% AND stage_id == 2"
+      action: { buy_zone_multiplier: 0.95, stop_loss_multiplier: 0.95 }
+      log: "US10Y折现率压制"
+
+    eu_debt_spread:
+      condition: "France_Germany_spread > 150bp"
+      action: { defensive_expert_weight_multiplier: 1.10 }
+      log: "欧元区尾部风险预警"
+
+    geopolitical_gpr:
+      condition: "GPR > 60_percentile"
+      action: { stop_loss_multiplier: 0.90, buy_high_multiplier: 0.95 }
+      log: "地缘风险风控收紧"
+
+    pizzint_sentinel:
+      condition: "DOUGHCON_level jumps up"
+      action: { geopolitical_agent_confidence_multiplier: 0.80 }
+      log: "极端事件早期预警"
+
+    huaqiangbei_spot:
+      condition: "spot_price_divergence == true AND industry IN ['electronics']"
+      action: { industry_cycle_confidence_multiplier: 0.85 }
+      log: "现货与合约价背离，景气度存疑"
+
+schemas:
+  AgentResearchOutput:
+    agent_id: str
+    score: float
+    confidence: float
+    evidence_list: list[str]
+    stage_context: int
+
+  FinalReportSchema:
+    ticker: str
+    final_judgment: Enum["undervalued", "fairly_valued", "overvalued"]
+    final_confidence: float
+    buy_zone: dict
+    sell_zone: dict
+    stop_loss: float
+    macro_warnings: list[str]
+    stage_id: int
+    portfolio_action: Enum["NEW", "HOLD", "SELL"]
+
+  PortfolioAllocation:
+    ticker: str
+    weight: float
+    expected_volatility: float
+    risk_parity_contribution: float
+
+error_handling:
+  auth_fail: "Check if MINIMAX_API_BASE matches API_KEY source. Check if DeepSeek base lacks /v1."
+  data_429: "Do NOT retry immediately. Switch to Baostock/Tushare. Reduce Semaphore concurrency."
+  json_truncation: "Ensure thinking.type=disabled for M3. Verify max_tokens > 4096."
+  financial_conflict: "IF营收增速(financial_health) differs from 增速(earnings_quality) by >30%, set both confidences to 0.0, raise Circuit Breaker."

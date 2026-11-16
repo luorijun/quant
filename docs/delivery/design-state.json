@@ -1,0 +1,226 @@
+{
+  "project": "defensive-quant-picker",
+  "version": "2026-11-12.v2",
+  "direction": {
+    "id": "dark-quant-terminal-v2",
+    "name": "深色专业数据台 · 攻防双态",
+    "desc": "沿用既有深色数据台视觉事实（中性面 #0b0e14/#151a23、主色 #38BDF8、红涨绿跌、零 CDN 零构建），新增攻/防语义色阶：进攻=琥珀橙 #ff9f45、防守=靛蓝 #7c9cff，与涨跌色系严格隔离。",
+    "user_confirmed": "2026-11-12（沿用深色数据台 + 新增攻/防语义色阶）",
+    "tokens": "src/quant_picker/web/static/design-system.css",
+    "rules": [
+      "红 #f4544c / 绿 #21ba72 只表示涨跌，不表示攻/防",
+      "两个前端共用同一套 token 与共享组件，不各写一份",
+      "纯静态、零外部依赖、离线可用；图表仍用原生 SVG",
+      "状态由确定性引擎给出，前端只呈现，不提供改写入口（仅运行台可人工指定状态用于对照）"
+    ]
+  },
+  "apps": [
+    {
+      "id": "defensive",
+      "title": "防守型选股看板",
+      "entry": "http://127.0.0.1:8848/",
+      "page": "static/index.html",
+      "script": "static/app.js",
+      "styles": ["static/styles.css", "static/design-system.css"]
+    },
+    {
+      "id": "platform",
+      "title": "AI 策略平台",
+      "entry": "http://127.0.0.1:8848/platform",
+      "page": "static/platform.html",
+      "script": "static/platform.js",
+      "styles": ["static/styles.css", "static/design-system.css", "static/platform.css"]
+    }
+  ],
+  "shared": {
+    "tokens_and_components": "static/design-system.css",
+    "scripts": ["static/regime.js", "static/charts.js"],
+    "shared_components": [
+      "ds-shell / ds-rail / ds-rail-item / ds-topbar / ds-content",
+      "ds-regime-strip（市场态势条：状态 + 三票 + 包权重 + 风险预算 + 对冲）",
+      "ds-card / ds-stat / ds-badge / ds-meter / ds-kv / ds-empty / ds-skeleton",
+      "ds-seat（席位契约卡）",
+      "ds-table（表格密度与表头）"
+    ],
+    "shared_scripts": [
+      "static/regime.js —— 读 GET /api/regime 并渲染态势条；两个前端共用同一份数据与组件"
+    ]
+  },
+  "pages": [
+    {
+      "id": "defensive.overview",
+      "title": "总览",
+      "nav": "总览 / 态势 · 漏斗 · 组合",
+      "source": "既有视图（重排首屏：新增 4 张概览指标卡 + 态势条）",
+      "first_screen_hero": "市场态势条（当前状态 / 三票 / 包权重 / 风险预算 / 对冲）",
+      "primary_action": "切到「运行台」发起选股",
+      "status": "implemented",
+      "notes": "概览卡：市场状态 / 筛选漏斗 / 选股结论 / 组合权重"
+    },
+    {
+      "id": "defensive.attack",
+      "title": "攻防态势",
+      "nav": "攻防态势 / 状态 · 预算 · 席位",
+      "source": "新增视图（把本轮新增的攻防引擎暴露到界面）",
+      "first_screen_hero": "市场状态（确定性计算）+ 风险预算与对冲",
+      "primary_action": "阅读席位契约与不可覆盖的部分",
+      "status": "implemented",
+      "sections": [
+        "市场状态（确定性计算）：当前状态 / 判定说明 / 三票明细",
+        "风险预算与对冲：股票·债券现金·对冲三段条 + 对冲工具与理由",
+        "单股攻防重研：选股 → 运行 → 席位输出闭环（本次新增）",
+        "状态路由表：四态 → 进攻/防守包权重与席位清单（当前态高亮）",
+        "六个席位的契约：来自 config/seats/*.md（唯一真相源）",
+        "不可被覆盖的部分：确定性计算优先的硬约束"
+      ],
+      "stock_panel": {
+        "title": "单股攻防重研",
+        "flow": "标的下拉（取自最近一次选股结果）→ 开始攻防重研 → 进度 → 席位输出 + 跨包合成 + 该股风险预算/对冲",
+        "entry_points": [
+          "攻防态势视图内的标的下拉",
+          "单股详情抽屉右上角「攻防重研」按钮（跳转并预选该股）",
+          "URL hash：#attack/<code>（可直达并预选）"
+        ],
+        "backend": "POST /api/stock/{code}/attack-defense → 202 + task_id；GET /api/run/{task_id} 轮询（kind=\"seats\"）→ GET /api/run/{task_id}/result 取结果",
+        "result_sections": [
+          "合成结论（含一票否决与否决席位）/ 进攻包 / 防守包 / 分歧度→仓位系数",
+          "该股的风险预算三段条与对冲工具、比例、预估成本",
+          "每个席位的方向徽标、得分、置信度、周期、止损、目标、分类证据链、催化、证伪条件"
+        ],
+        "measured": "600941 中国移动 实跑 73 秒完成（DEFENSIVE 态只跑防守包三席，进攻包按 routing 权重 0 不跑）"
+      }
+    },
+    {
+      "id": "defensive.results",
+      "title": "选股结果",
+      "nav": "选股结果 / Top N · 单股详情",
+      "source": "既有视图（表格与抽屉保留，沿用新 token）",
+      "first_screen_hero": "Top N 明细表",
+      "primary_action": "点击任意行打开单股详情抽屉",
+      "status": "implemented"
+    },
+    {
+      "id": "defensive.transparency",
+      "title": "模型透明性",
+      "nav": "模型透明性 / 铁律 · 阈值 · 规则",
+      "source": "既有视图",
+      "first_screen_hero": "铁律（Iron Rules）",
+      "primary_action": "核对规约原文",
+      "status": "implemented"
+    },
+    {
+      "id": "defensive.availability",
+      "title": "数据可得性",
+      "nav": "数据可得性 / 字段来源 · 修复",
+      "source": "既有视图",
+      "first_screen_hero": "可得性三档总览",
+      "primary_action": "按「怎么补齐」修数据源",
+      "status": "implemented"
+    },
+    {
+      "id": "defensive.console",
+      "title": "运行台",
+      "nav": "运行台 / 发起 · 进度 · 导出",
+      "source": "既有视图 + 新增「市场状态」选择",
+      "first_screen_hero": "运行参数（含市场状态）",
+      "primary_action": "开始选股",
+      "status": "implemented",
+      "changes": [
+        "新增 市场状态 下拉：自动探测（默认）/ 全攻 / 谨慎进攻 / 谨慎防守 / 全守；指定即覆盖自动探测值",
+        "提交体新增 regime_state 字段（后端 RunRequest 校验四态）"
+      ]
+    },
+    {
+      "id": "platform.strategies",
+      "title": "策略工作台",
+      "nav": "策略工作台 / 写策略 · 校验 · 库",
+      "source": "既有视图（外壳与卡片对齐新设计系统）",
+      "first_screen_hero": "平台状态",
+      "primary_action": "AI 写策略 / 新建策略",
+      "status": "implemented"
+    },
+    {
+      "id": "platform.screener",
+      "title": "策略选股",
+      "nav": "策略选股 / 第 4 道关卡",
+      "source": "既有视图（外壳对齐）",
+      "first_screen_hero": "策略参数",
+      "primary_action": "用策略跑一次选股",
+      "status": "implemented"
+    },
+    {
+      "id": "platform.factors",
+      "title": "因子研究",
+      "nav": "因子研究 / IC · 分位 · FDR",
+      "source": "既有视图（外壳对齐）",
+      "first_screen_hero": "因子目录",
+      "primary_action": "选因子跑 IC / FDR",
+      "status": "implemented"
+    },
+    {
+      "id": "platform.backtest",
+      "title": "回测",
+      "nav": "回测 / 净值 · 绩效",
+      "source": "既有视图（外壳对齐）",
+      "first_screen_hero": "净值曲线",
+      "primary_action": "选区间跑回测",
+      "status": "implemented"
+    }
+  ],
+  "scenes": [
+    {
+      "id": "first_enter",
+      "name": "首次进入（无历史结果）",
+      "expect": "顶部态势条显示真实市场状态；选股结果页显示空态并指向运行台；不出现演示数据横幅",
+      "verified": "browser"
+    },
+    {
+      "id": "existing_record",
+      "name": "已有记录（上次结果可用）",
+      "expect": "总览漏斗与关键指标、选股结果表 10 行、单股抽屉可打开",
+      "verified": "browser"
+    },
+    {
+      "id": "operating",
+      "name": "正在操作（运行中）",
+      "expect": "运行台显示阶段与百分比；日志追加；再次提交返回 409",
+      "verified": "not-run（本轮未发起完整选股，避免覆盖 last_run.json）"
+    },
+    {
+      "id": "success",
+      "name": "成功",
+      "expect": "任务 done，结果落盘，导出按钮可用",
+      "verified": "not-run（同上）"
+    },
+    {
+      "id": "failure",
+      "name": "失败（数据源不可得 / 任务异常）",
+      "expect": "任务状态 error + 中文原因；空结果不覆盖上一次有效结果",
+      "verified": "not-run（同上）"
+    },
+    {
+      "id": "cancel_retry",
+      "name": "取消 / 重试",
+      "expect": "无取消按钮时，任务自然结束即可重试；409 时提示已有任务在跑",
+      "verified": "not-run"
+    },
+    {
+      "id": "regime_unavailable",
+      "name": "市场状态不可得",
+      "expect": "态势条显示回退全守并写明原因；筛子用防守阈值；不猜测进攻状态",
+      "verified": "code（runner.current_regime 失败分支）"
+    }
+  ],
+  "api_added": [
+    "GET /api/regime —— 市场状态（三票 / 否决 / 滞回 / 路由 / 风险预算 / 对冲）",
+    "GET /api/seats —— 七个在编席位的契约（进攻包 3 + 防守包 3 + 共享席缠论 1，来自 config/seats/*.md）",
+    "POST /api/stock/{code}/attack-defense —— 单股攻防重研（后台任务，kind=seats）",
+    "GET /api/spec —— 新增 seat_routing / regime_budget / hedge / cppi / synthesis / thresholds_by_regime",
+    "POST /api/run —— 新增 regime_state（可选，四态校验）"
+  ],
+  "open_items": [
+    "整轮选股都跑席位链路的开关未做：席位链路单股 2–4 分钟（实测 73 秒/只），整轮 10 只会超过 30 分钟；当前是按需单股触发",
+    "攻/防状态下的 Stage3 阈值是引擎自设起点（origin: engine），待回测校准",
+    "单股攻防重研的结果只保存在内存任务 store：进程重启后丢失（与整轮选股结果的落盘语义不同）；如需留档可再接 last_run.json 之外的单独持久化"
+  ]
+}

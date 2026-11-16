@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "defensive-quant-picker"
+version = "0.3.0"
+description = "防守型量化选股与深度尽调系统：四级漏斗粗筛 + 德尔菲单股重研 + 宏观多因子校准"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "quant-picker" }]
+keywords = ["stock", "quant", "screener", "delphi", "valuation", "a-share", "mcp"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Topic :: Office/Business :: Financial :: Investment",
+    "Natural Language :: Chinese (Simplified)",
+]
+
+dependencies = [
+    "pandas>=2.0.0",
+    "numpy>=1.24.0",
+    "akshare>=1.20.0",
+    "baostock",
+    "tushare",
+    "arch>=6.0",
+    "litellm>=1.40.0",
+    "pydantic>=2.6.0",
+    "PyYAML>=6.0",
+    "python-dotenv>=1.0",
+    "fastmcp>=0.4.0",
+    "requests>=2.31.0",
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+quant-picker = "quant_picker.cli:main"
+
+[project.urls]
+Documentation = "https://github.com/your-org/defensive-quant-picker#readme"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+quant_picker = ["config/*.yaml", "config/*.md", "config/seats/*.md", "web/static/*", "web/static/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

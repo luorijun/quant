@@ -1,0 +1,10 @@
+QuantDinger (https://github.com/OpenByteInc/QuantDinger)
+Copyright 2025-2026 Open Byte Inc. and QuantDinger contributors
+
+This package contains code distilled from the QuantDinger backend (Apache-2.0):
+  utils/safe_exec.py, utils/safe_exec_worker.py, utils/thread_capacity.py,
+  services/strategy_v2/{models,frequencies,instruments,contract}.py,
+  services/strategy_direction.py, services/market_context.py,
+  services/strategy_runtime/signals.py
+
+QuantDinger is a trademark of Open Byte Inc. and is not used to name this package.

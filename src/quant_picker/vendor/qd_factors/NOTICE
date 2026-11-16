@@ -1,0 +1,3 @@
+QuantDinger (https://github.com/OpenByteInc/QuantDinger) - Copyright 2025-2026 Open Byte Inc. and QuantDinger contributors
+
+Distilled from QuantDinger v5.8.1, backend_api_python/app/services/: factors/registry.py, factors/research.py, factors/catalog.py, factors/talib_adapter.py, factors/qlib_adapter.py, strategy_v2/factor_research.py, strategy_v2/factor_benchmark.py, strategy_evolution/statistics.py, strategy_evolution/walk_forward.py, market/technical_indicators.py, backtest/metrics.py, custom_factors.py, market_schedule.py

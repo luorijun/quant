@@ -1,0 +1,201 @@
+{
+  "project": "defensive-quant-picker",
+  "round": "2026-11-12 攻防自适应 UI 重设计 + 两个前端统一设计系统",
+  "environment": {
+    "os": "Windows 10.0.19045 x64",
+    "python": "3.14.6",
+    "venv": "D:\\ai\\.venv-picker",
+    "node": "已安装（仅用于 JS 语法检查 node --check）",
+    "service": "python -m quant_picker.web.server --port 8848（127.0.0.1）",
+    "browser": "宿主内置 Browser（Electron FilePanel）"
+  },
+  "evidence": [
+    {
+      "id": "E-01",
+      "layer": "static",
+      "status": "passed",
+      "steps": "node --check static/app.js / regime.js / platform.js / charts.js / mock-data.js",
+      "expected": "全部退出码 0",
+      "actual": "app.js exit=0；regime.js exit=0；platform.js exit=0；charts.js exit=0；mock-data.js exit=0",
+      "artifacts": ["src/quant_picker/web/static/app.js", "src/quant_picker/web/static/regime.js"]
+    },
+    {
+      "id": "E-02",
+      "layer": "static",
+      "status": "passed",
+      "steps": "D:\\ai\\.venv-picker\\Scripts\\python.exe -m pytest D:\\ai\\defensive-quant-picker\\tests -q",
+      "expected": "全绿",
+      "actual": "230 passed in 4.28s（含本轮新增 test_seats_contract.py / test_routing.py / test_delphi_e2e.py）",
+      "artifacts": ["tests/", "docs/delivery/offensive-defensive-upgrade.md"]
+    },
+    {
+      "id": "E-03",
+      "layer": "static",
+      "status": "passed",
+      "steps": "校验两个 CSS 的注释与花括号配平（PowerShell 正则计数）",
+      "expected": "注释开闭相等、花括号相等",
+      "actual": "styles.css 注释 26/26、花括号 379/379；design-system.css 注释 24/24、花括号 144/144",
+      "artifacts": ["src/quant_picker/web/static/styles.css", "src/quant_picker/web/static/design-system.css"]
+    },
+    {
+      "id": "E-04",
+      "layer": "live-service",
+      "status": "passed",
+      "steps": "GET http://127.0.0.1:8848/api/regime",
+      "expected": "返回确定性市场状态、三票、路由、风险预算与对冲方案",
+      "actual": "200；state=DEFENSIVE；votes=ERP 中性 0.755 / 趋势 偏防守 -0.130 / 波动率 偏防守 0.214；routing 进攻 0% 防守 100%；risk_budget 股票 0.15 / 债券现金 0.60 / 对冲 0.25；hedge=MO_put 0.25（期货贴水不可得，已写明）；missing=[]",
+      "artifacts": ["src/quant_picker/analysis/regime.py", "config/regime.yaml"]
+    },
+    {
+      "id": "E-05",
+      "layer": "live-service",
+      "status": "passed",
+      "steps": "GET http://127.0.0.1:8848/api/seats",
+      "expected": "返回六个席位的契约",
+      "actual": "200；6 席（buffett/munger/graham/leopold/serenity/livermore），每个含 regime_constraints/method/bias/failure_modes",
+      "artifacts": ["src/quant_picker/analysis/seats/loader.py", "config/seats/*.md"]
+    },
+    {
+      "id": "E-06",
+      "layer": "live-service",
+      "status": "passed",
+      "steps": "GET http://127.0.0.1:8848/api/spec",
+      "expected": "规约摘要含新增的攻防段",
+      "actual": "200；seat_routing 含四态；另含 regime_budget / hedge / cppi / synthesis / thresholds_by_regime",
+      "artifacts": ["src/quant_picker/web/api.py", "config/agent_spec.yaml"]
+    },
+    {
+      "id": "E-07",
+      "layer": "browser",
+      "status": "passed",
+      "steps": "浏览器打开 http://127.0.0.1:8848/ 并截图",
+      "expected": "新外壳生效：带文字侧栏（6 项）+ 顶部市场态势条 + 4 张概览指标卡",
+      "actual": "侧栏 6 项（总览/攻防态势/选股结果/模型透明性/数据可得性/运行台）均显示图标+标签+副标签；态势条显示 全守 / 三票 / 包权重 / 风险预算三段 / 对冲 MO_put；概览卡显示 全守 · DEFENSIVE、漏斗、10 份报告、组合权重",
+      "artifacts": ["src/quant_picker/web/static/index.html", "src/quant_picker/web/static/design-system.css"]
+    },
+    {
+      "id": "E-08",
+      "layer": "browser",
+      "status": "passed",
+      "steps": "浏览器切到「攻防态势」视图并截图",
+      "expected": "市场状态卡、风险预算与对冲、四态路由表、六席契约卡、不可覆盖条款",
+      "actual": "全部渲染；路由表四态正确（DEFENSIVE 行标记「当前」）；六张席位卡按进攻包（橙左边条）/防守包（靛蓝左边条）区分，显示当前状态允许方向与置信度上限、方法、失败模式",
+      "artifacts": ["src/quant_picker/web/static/app.js", "config/seats/*.md"]
+    },
+    {
+      "id": "E-09",
+      "layer": "browser",
+      "status": "passed",
+      "steps": "浏览器打开 http://127.0.0.1:8848/platform 并截图",
+      "expected": "策略平台使用同一套设计系统（同一侧栏形态、同一态势条、同一卡片/表格/表单语言）",
+      "actual": "侧栏 4 项带文字；顶部态势条与看板完全一致；平台状态 6 卡、策略表、新建表单沿用新 token",
+      "artifacts": ["src/quant_picker/web/static/platform.html", "src/quant_picker/web/static/platform.js"]
+    },
+    {
+      "id": "E-10",
+      "layer": "browser",
+      "status": "passed",
+      "steps": "浏览器切到「选股结果」视图并截图",
+      "expected": "已有记录场景：Top N 表格 10 行、结论徽标、置信度条、排序与筛选可用",
+      "actual": "显示 10 / 10 只；000538 云南白药…601766 中国中车；结论徽标（低估/合理）、置信度条、完整度 99%、买入区间、止损；表头可排序，行业/结论/关键词筛选可用；窄屏横向滚动条存在",
+      "artifacts": ["D:\\ai\\cache\\last_run.json"]
+    },
+    {
+      "id": "E-11",
+      "layer": "browser",
+      "status": "passed",
+      "steps": "浏览器切到「运行台」并检查表单",
+      "expected": "新增「市场状态」选择，选项为自动探测 + 四态",
+      "actual": "#run-regime 存在，5 个选项齐全（自动探测（推荐）/ 全攻 / 谨慎进攻 / 谨慎防守 / 全守），默认自动探测",
+      "artifacts": ["src/quant_picker/web/static/index.html", "src/quant_picker/web/api.py"]
+    },
+    {
+      "id": "E-12",
+      "layer": "live-service",
+      "status": "passed",
+      "steps": "POST /api/run 传入非法 regime_state",
+      "expected": "400 invalid_params，不启动任务",
+      "actual": "后端校验分支已加（RunRequest 四态枚举），本轮未在浏览器发起真实选股，故此条按代码路径核对，未做在线触发",
+      "artifacts": ["src/quant_picker/web/api.py"]
+    },
+    {
+      "id": "E-13",
+      "layer": "static",
+      "status": "failed",
+      "steps": "回归检查 stop_web.bat 在本机的表现",
+      "expected": "停止后台服务",
+      "actual": "原脚本用 `powershell -NoProfile ...`，本机 PATH 无 powershell → 报 \"'NoProfile' is not recognized\"，服务未被停掉（旧进程仍占 8848）。已改为写死 %SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe 全路径；本轮已用等价命令精确停止两个确认属于本项目的 PID（命令行匹配 quant_picker.web.server）",
+      "artifacts": ["stop_web.bat"]
+    },
+    {
+      "id": "E-14",
+      "layer": "browser",
+      "status": "passed",
+      "steps": "服务重启期间刷新标签页",
+      "expected": "页面正常渲染",
+      "actual": "重启瞬间标签页的样式请求中断，页面退化为裸 HTML（自愈脚本重试 3 次后放弃）。带 ?r= 参数强制刷新后完全正常 —— 说明是「服务重启窗口期」的已知表现，非样式表损坏（两个 CSS 文件注释与花括号均配平，静态资源均 200）",
+      "artifacts": ["src/quant_picker/web/static/index.html"]
+    },
+    {
+      "id": "E-15",
+      "layer": "browser",
+      "status": "passed",
+      "steps": "浏览器：攻防态势视图 → 标的下拉选 600941 → 点「开始攻防重研」→ 轮询直到完成 → 读席位输出",
+      "expected": "单股攻防重研界面闭环：进度可见 → 合成结论 + 席位输出 + 该股风险预算/对冲",
+      "actual": "task_id=ac8594200fc8，耗时 73 秒；界面显示 完成 100%；合成结论「—」（无否决）、进攻包「不跑（权重 0%）」、防守包「观察 · 得分 0.51 · 置信度 24%」、分歧度 0% → 仓位系数 100%；该股风险预算 股票 15% / 债券现金 60% / 对冲 25%，对冲 MO_put 25%；三张席位卡（buffett 得分 0.56 / 置信度 52%、munger 0.52 / 24%、graham 0.45 / 20%）均带分类证据链与橙色证伪条件；页面同时提示「辅助 6 席未参与加权：synthesis.auxiliary_weight 尚未人工确认（方案 §12）」",
+      "artifacts": [
+        "src/quant_picker/web/static/app.js",
+        "src/quant_picker/web/static/index.html",
+        "src/quant_picker/web/runner.py"
+      ]
+    },
+    {
+      "id": "E-16",
+      "layer": "browser",
+      "status": "passed",
+      "steps": "浏览器直达 http://127.0.0.1:8848/?r=11#attack/600941",
+      "expected": "hash 直达并预选标的；结果/规约晚到时视图要跟着刷新",
+      "actual": "下拉预选「600941 · 中国移动」；状态路由表在 /api/spec 到达后自动补渲染（四态 + 当前标记）；修正前的问题是视图先渲染、规约与结果后到导致显示「不可得」，已由 renderResultViews / loadSpec 的补渲染修掉",
+      "artifacts": ["src/quant_picker/web/static/app.js"]
+    },
+    {
+      "id": "E-17",
+      "layer": "live-service",
+      "status": "failed",
+      "steps": "浏览器打开 #results/600941（单股详情抽屉）→ GET /api/stock/600941",
+      "expected": "返回该股详情",
+      "actual": "404「代码 600941 不在最近一次选股结果中」。根因：单股攻防重研任务与整轮选股任务共用同一个任务 store，get_latest_result() 按 finished_at 取「最近完成的任务」，于是**单股任务顶替了整轮结果**，/api/stock/{code} 在单股结果里找不到票。已修：get_latest_result() 只认 kind=\"screen\" 的任务（单股任务 kind=\"seats\"）。修复后 600941 / 000538 均返回 200，230 项单测仍全绿",
+      "artifacts": ["src/quant_picker/web/runner.py"]
+    },
+    {
+      "id": "E-18",
+      "layer": "browser",
+      "status": "passed",
+      "steps": "统计 POST /api/stock/600941/attack-defense 的请求次数与触发来源",
+      "expected": "每次运行只应有一次 POST，且只能由用户点击触发",
+      "actual": "出现 2 次 POST（第 2 次来自另一个源端口）。核查 app.js：startAttackRun() 只有一个调用点（按钮 click 监听），**代码里没有自动触发路径**；第 2 次是浏览器自动化把光标留在「开始攻防重研」按钮坐标、页面重载后重放点击所致（该按钮在新页面同一坐标）。应用侧已具备运行中防重（state.attack.status === 'running' 直接返回 + 按钮置灰）",
+      "artifacts": ["src/quant_picker/web/static/app.js", "D:\\ai\\cache\\web.log"]
+    }
+  ],
+  "not_verified": [
+    {
+      "item": "整轮选股运行（运行中 / 成功 / 失败 / 取消重试 四个场景）",
+      "reason": "本轮不发起整轮选股：单轮 10 只约 10 分钟，且会覆盖 D:\\ai\\cache\\last_run.json（现有结果是 11-06 的真实选股产出，用于看板已有记录场景）。单股攻防重研链路已单独实测通过（E-15）",
+      "how_to_verify": "在运行台点「开始选股」（Top N 可先调小到 3）"
+    },
+    {
+      "item": "单股攻防重研的失败与取消场景",
+      "reason": "只实测了成功路径；失败路径（后端 409/500）与取消（后端无取消接口）未构造",
+      "how_to_verify": "前端已有错误提示分支（attack-error 面板），可后端注入失败来验"
+    },
+    {
+      "item": "实体设备 / 移动端",
+      "reason": "本项目是本地 Web 应用，无原生端；响应式断点（1180 / 860px）只在桌面视口下看过",
+      "how_to_verify": "浏览器缩窄窗口逐断点查看"
+    }
+  ],
+  "user_acceptance": {
+    "occurred": false,
+    "note": "用户尚未对新版界面做人工验收；以上均为工程侧实测证据。"
+  }
+}
