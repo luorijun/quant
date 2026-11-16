@@ -154,7 +154,7 @@ class LLMRouter:
         except ImportError as exc:  # pragma: no cover
             raise AuthError(
                 "litellm 未安装，无法调用 LLM（pip install litellm）",
-                {"hint": "pip install -r requirements.txt"},
+                {"hint": "请安装 pyproject.toml 中声明的项目依赖"},
             ) from exc
 
         if not self.settings.minimax_api_key:

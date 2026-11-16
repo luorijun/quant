@@ -33,14 +33,11 @@ CONFIG_DIRS = ("seats",)
 # 源码包要带上的内容
 INCLUDE_FILES = [
     "README.md",
-    "requirements.txt",
     "pyproject.toml",
     "setup.py",
     "MANIFEST.in",
     ".env.example",
     ".gitignore",
-    "install_windows.bat",
-    "install.sh",
 ]
 INCLUDE_DIRS = ["src", "config", "docs", "scripts", "tests"]
 EXCLUDE_DIRS = {
