@@ -9,94 +9,50 @@ src/quant_picker/        <- 实现（漏斗 / 德尔菲 / 宏观校准 / MCP 工
 tests/                   <- 281 项离线单元测试
 ```
 
-## 0. 目录布局（全部落在 D 盘）
-
-| 位置 | 内容 |
-|------|------|
-| `D:\ai\defensive-quant-picker\` | **项目本体**：源码 / 规约 / 文档 / 测试 / 打包脚本 |
-| `D:\ai\.venv-picker\` | **独立**虚拟环境（自带全部依赖，不依赖 C 盘 site-packages），`quant-picker` 命令装在这里 |
-| `D:\ai\cache\` | 基本面补全缓存（由 `.env` 的 `QUANT_CACHE_DIR` 指定） |
-| `D:\ai\pip-cache\` | pip 下载缓存（由用户级环境变量 `PIP_CACHE_DIR` 指向，不再写 C 盘） |
-| `D:\ai\wheels\` | 离线 wheel 备用区（网络慢时 `pip install --find-links D:\ai\wheels` 直接命中） |
-| `D:\ai\defensive-quant-picker\dist\` | 打包产物（wheel / 源码 zip） |
-
-C 盘只剩 Python 本体与 MCode 运行时自身的数据，本项目**不往 C 盘写任何文件**：
-
-- 项目源码 / 依赖 / 缓存 / 产物 → 全在 D 盘；
-- pip 缓存 736MB 已迁到 `D:\ai\pip-cache`，并 `setx PIP_CACHE_DIR` 永久改向；
-- C 盘系统 Python 里本次装上去的顶层包已卸载，只保留它原本就有的公共依赖；
-- MCode 运行时自己的会话目录由运行时管理（旧的 512MB 历史会话可手动删）。
-
-> 环境完全自给自足：`D:\ai\.venv-picker` 里的 pandas / akshare / litellm / fastapi / fastmcp 等全部自带，运行本项目**不依赖 C 盘的任何 site-packages**。
-
-日常命令：
-
-```powershell
-D:\ai\.venv-picker\Scripts\quant-picker.exe llm-check
-D:\ai\.venv-picker\Scripts\quant-picker.exe live-check
-D:\ai\.venv-picker\Scripts\quant-picker.exe screen --top 10 --out D:\ai\defensive-quant-picker\reports\run.json
-D:\ai\.venv-picker\Scripts\quant-picker.exe web     # 看板 http://127.0.0.1:8848/
-```
-
-重建虚拟环境（换机器时，全程离线可用）：
-
-```powershell
-py -3 -m venv D:\ai\.venv-picker
-D:\ai\.venv-picker\Scripts\python.exe -m pip install --cache-dir D:\ai\pip-cache -e "D:\ai\defensive-quant-picker[dev]"
-```
-
 ## 1. 快速开始
 
-### 方式一：安装包（推荐）
+在包含 `pyproject.toml` 和 `uv.lock` 的项目根目录运行以下命令，启动本地 Web 看板。
 
 ```bash
-# Windows
-install_windows.bat
-# macOS / Linux
-bash install.sh
-
-# 或手动
-py -3 -m pip install -r requirements.txt
-py -3 -m pip install .
+uv run --locked --python 3.13 python -m quant_picker.web.server
 ```
 
-装完直接用命令：
+首次运行时，uv 会自动创建 `.venv` 并按 `uv.lock` 安装依赖。以后用同一条命令启动即可。若只需安装依赖，运行 `uv sync --locked --python 3.13`。
+
+### 常用命令
 
 ```bash
-quant-picker llm-check              # 测试 LLM 连通性
-quant-picker live-check            # 实盘数据链路体检
-quant-picker screen --top 10       # 跑完整选股流程
-quant-picker web                   # 启动本地 Web 看板（127.0.0.1:8848）
-quant-picker mcp                   # 启动 MCP 服务器（stdio）
-python -m quant_picker --help       # 同上
+uv run --locked quant-picker llm-check              # 测试 LLM 连通性
+uv run --locked quant-picker live-check            # 实盘数据链路体检
+uv run --locked quant-picker screen --top 10       # 跑完整选股流程
+uv run --locked quant-picker web                   # 启动本地 Web 看板（127.0.0.1:8848）
+uv run --locked quant-picker mcp                   # 启动 MCP 服务器（stdio）
+uv run --locked python -m quant_picker --help       # 同上
 ```
 
 `.env` 查找顺序：当前工作目录 → 仓库根 → `~/.quant_picker/.env`（安装成 pip 包后用当前目录或用户目录）。
 
-### 方式二：直接跑源码
+### 直接运行脚本
 
 ```bash
-py -3 -m pip install -r requirements.txt
-py -3 scripts/run_screen.py --market cn --top 10 --out report.json
+uv run --locked python scripts/run_screen.py --market cn --top 10 --out report.json
 
 # 离线冒烟：合成数据跑通全流程，不联网、不调用 LLM
-py -3 scripts/run_screen.py --synthetic
+uv run --locked python scripts/run_screen.py --synthetic
 
 # 实盘体检：分段计时 + 数据源可达性（随时可复测）
-py -3 scripts/live_check.py
-py -3 scripts/live_check.py --quick
+uv run --locked python scripts/live_check.py
+uv run --locked python scripts/live_check.py --quick
 
 # 单元测试（离线）
-py -3 -m pytest tests -q
+uv run --locked --extra dev python -m pytest tests -q
 ```
-
-> Windows 上用 `py -3`；macOS/Linux 用 `python3`。
 
 ## 1.0 Web 看板（新增）
 
 ```bash
-quant-picker web                    # 默认 127.0.0.1:8848
-quant-picker web --port 9000        # 换端口
+uv run --locked --python 3.13 python -m quant_picker.web.server                # 默认 127.0.0.1:8848
+uv run --locked --python 3.13 python -m quant_picker.web.server --port 9000    # 换端口
 ```
 
 浏览器打开 `http://127.0.0.1:8848/`。四个视图：
@@ -112,20 +68,11 @@ quant-picker web --port 9000        # 换端口
 
 前端零依赖、零 CDN、零构建：原生 HTML/CSS/JS + 手写 SVG 图表，断网也能显示界面。
 
-### 启动方式（选一个）
+服务运行期间请保持终端打开，按 `Ctrl+C` 停止服务。
 
-| 方式 | 说明 |
-|------|------|
-| **双击 `start_web_hidden.bat`**（推荐） | 服务在**后台独立进程**运行，关掉窗口/关掉 MCode 会话都不受影响；重复双击不会起第二个实例 |
-| 双击 `start_web.bat` | 在控制台里跑，日志直接可见，关掉那个黑窗口才停服务 |
-| `D:\ai\.venv-picker\Scripts\quant-picker.exe web` | 命令行方式 |
-
-> **为什么强调后台启动**：服务进程如果跟着某个会话一起被回收，浏览器就会连不上后端，
+> 如果浏览器连不上后端，
 > 前端会**自动回退到内置演示数据**——那些数字全是写死的假值（连「不可得」都是假的）。
-> 现在这个回退是**吸顶橙色横幅 + 每 5 秒自动重连**，后端一起来会自动切回真实数据；
-> 但正确的做法还是用上面的后台启动方式。
-
-停止服务：双击 `stop_web.bat`。
+> 现在这个回退是**吸顶橙色横幅 + 每 5 秒自动重连**，后端一起来会自动切回真实数据。
 
 
 后端接口契约见 `docs/delivery/api-contract.md`，运行期记录见 `docs/delivery/`（scope / rules / design-state / component-map / evidence）。
@@ -330,7 +277,6 @@ scripts/build_package.py        打包（wheel / sdist / 源码 zip）
 scripts/llm_check.py            LLM 连通性测试
 tests/test_core.py              47 项离线测试
 pyproject.toml / setup.py       打包元数据（setup.py 负责构建前同步 config/）
-install_windows.bat / install.sh  一键安装
 ```
 
 ## 9. 本机网络实测（2026-10-28）
@@ -462,7 +408,7 @@ set HTTP_PROXY=http://127.0.0.1:7890
 | 某个数据源卡死后，每只股票都白等 8 分钟 | provider 链是串行的，一个源挂住就拖垮整批 | `ProviderRegistry` 加**进程级熔断**：同一源连续 2 次超时即在本进程内跳过（成功即清零） |
 | 某只股票明明能取到却报"历史行情缺失" | 错误文本里带 `limit` 字样会**直接中断整条 provider 链**，后面的 akshare 通道根本没被试 | 限流只标记不再中断链；全部源都失败时才抛限流异常 |
 
-另外：**服务请用 `start_web.bat`（或终端里 `quant-picker web`）启动**，不要用分离进程方式拉起 —— 分离进程拿不到连接器的鉴权租约。
+另外：**服务请用 `uv run --locked --python 3.13 python -m quant_picker.web.server` 启动**，不要用分离进程方式拉起 —— 分离进程拿不到连接器的鉴权租约。
 
 可用环境变量：`QUANT_BAOSTOCK_TIMEOUT`（Baostock socket 超时秒，默认 8）、`QUANT_FETCH_TIMEOUT`（整批抓取上限秒，默认按代码数自适应）。
 
