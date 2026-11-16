@@ -4,7 +4,7 @@
 
 * 单文件 SQLite，零运维；后续整体迁移 PostgreSQL 只需换掉本模块实现。
 * 每次调用独立连接 + WAL，避免 FastAPI 线程池下的跨线程连接问题。
-* 不引入 ORM，保持零第三方依赖。
+* 读写数据库使用标准库 ``sqlite3``。
 """
 
 from __future__ import annotations
@@ -17,6 +17,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
+
+from ..config import cache_dir
 
 __all__ = [
     "db_path",
@@ -115,15 +117,12 @@ def now_iso() -> str:
 
 
 def db_path() -> Path:
-    """数据库文件路径。
-
-    优先 ``QUANT_PLATFORM_DB``；否则落在 ``QUANT_CACHE_DIR``（默认 ``D:\\ai\\cache``）下。
-    """
+    """优先使用 ``QUANT_PLATFORM_DB``，否则使用共享缓存目录。"""
+    directory = cache_dir()
     explicit = os.environ.get("QUANT_PLATFORM_DB", "").strip()
     if explicit:
         return Path(explicit)
-    cache_dir = os.environ.get("QUANT_CACHE_DIR", "").strip() or r"D:\ai\cache"
-    return Path(cache_dir) / "platform.db"
+    return directory / "platform.db"
 
 
 @contextmanager

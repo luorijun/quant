@@ -26,6 +26,7 @@ from fastapi.responses import FileResponse, HTMLResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from starlette.exceptions import HTTPException as StarletteHTTPException  # noqa: E402
 
+from ..config import load_dotenv_if_present  # noqa: E402
 from .api import Utf8JSONResponse, router  # noqa: E402
 from .platform_api import router as platform_router  # noqa: E402
 
@@ -101,6 +102,7 @@ def create_app() -> FastAPI:
     """装配 FastAPI 应用：API 路由 + 静态看板。"""
     from .. import __version__
 
+    load_dotenv_if_present()
     app = FastAPI(
         title="防守型量化选股看板",
         description="本地单用户服务：选股任务编排、结果查询、数据源健康与规约摘要",

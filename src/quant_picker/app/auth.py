@@ -1,4 +1,4 @@
-"""鉴权层：口令散列 + HS256 JWT。零第三方依赖。
+"""鉴权层：用标准库实现口令散列与 HS256 JWT。
 
 设计约束：
 
@@ -18,8 +18,9 @@ import json
 import os
 import secrets
 import time
-from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
+
+from ..config import cache_dir
 
 __all__ = [
     "hash_password",
@@ -84,17 +85,12 @@ def verify_password(password: str, stored: Optional[str]) -> bool:
 # ==========================================
 # JWT (HS256)
 # ==========================================
-def _secret_file() -> Path:
-    cache_dir = os.environ.get("QUANT_CACHE_DIR", "").strip() or r"D:\ai\cache"
-    return Path(cache_dir) / "jwt_secret.key"
-
-
 def token_secret() -> bytes:
     """签名密钥：优先环境变量，否则在缓存目录生成一次并持久化。"""
+    path = cache_dir() / "jwt_secret.key"
     env = os.environ.get("QUANT_JWT_SECRET", "").strip()
     if env:
         return env.encode("utf-8")
-    path = _secret_file()
     if path.exists():
         value = path.read_text(encoding="utf-8").strip()
         if value:
