@@ -16,20 +16,28 @@
 from __future__ import annotations
 
 import logging
-import os
-import pickle
-import threading
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from ._cache import (
+    VersionedRecordCache,
+    get_or_fetch_raw,
+    load_versioned_pickle,
+    save_versioned_pickle,
+)
+from ._utils import (
+    cache_hours,
+    call_timeout as _call_timeout,
+    norm_code as _norm_code,
+    parse_float as _num,
+    prefixed_code as _prefixed,
+)
 
 log = logging.getLogger(__name__)
 
 _DEFAULT_CACHE_HOURS = 24
 # 磁盘缓存版本：字段结构变化时递增，旧缓存直接忽略重建
 _GOODWILL_CACHE_VERSION = 2
-_CACHE_LOCK = threading.Lock()
-_MEMO: Dict[str, Dict[str, Any]] = {}
 
 # 净资产列优先级（取第一个能解析出正数的）
 # 沪深表头不一致，且同一家公司不同期报表也可能换口径，故按「精确名 -> 模式」两级兜底。
@@ -67,52 +75,6 @@ def _equity_candidates(columns: Any) -> List[str]:
     return out
 
 
-def _norm_code(value: Any) -> Optional[str]:
-    if value is None:
-        return None
-    digits = "".join(ch for ch in str(value).strip() if ch.isdigit())
-    if len(digits) > 6:
-        digits = digits[-6:]
-    if len(digits) != 6:
-        return None
-    return digits
-
-
-def _prefixed(code: str) -> Optional[str]:
-    """600519 -> sh600519；000001 -> sz000001；不支持的代码返回 None。"""
-    norm = _norm_code(code)
-    if not norm:
-        return None
-    if norm.startswith(("6", "5", "9")):
-        return f"sh{norm}"
-    if norm.startswith(("0", "2", "3")):
-        return f"sz{norm}"
-    return None
-
-
-def _num(value: Any) -> Optional[float]:
-    """解析数值；空值/非数字返回 None。"""
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value) if value == value else None
-    text = str(value).strip().replace(",", "")
-    if not text or text.lower() in {"nan", "none", "-", "--"}:
-        return None
-    try:
-        number = float(text)
-    except ValueError:
-        return None
-    return number if number == number else None
-
-
-def _call_timeout(default: int = 25) -> int:
-    try:
-        return int(os.environ.get("QUANT_DATA_TIMEOUT", default))
-    except (TypeError, ValueError):
-        return default
-
-
 def _run(func: Any, timeout: int, label: str) -> Any:
     """带超时保护的调用（复用 providers.run_with_timeout，延迟导入避免循环依赖）。"""
     from .providers import run_with_timeout
@@ -132,54 +94,56 @@ def _cache_path() -> Path:
 
 
 def _cache_hours() -> int:
-    try:
-        return int(os.environ.get("QUANT_GOODWILL_CACHE_HOURS", _DEFAULT_CACHE_HOURS))
-    except (TypeError, ValueError):
-        return _DEFAULT_CACHE_HOURS
+    return cache_hours("QUANT_GOODWILL_CACHE_HOURS", _DEFAULT_CACHE_HOURS)
+
+
+_CACHE = VersionedRecordCache(
+    _cache_path,
+    _GOODWILL_CACHE_VERSION,
+    _cache_hours,
+    label="商誉",
+)
 
 
 def _load_disk_cache(max_age_hours: int) -> Dict[str, Dict[str, Any]]:
-    path = _cache_path()
-    if not path.exists():
-        return {}
-    age_h = (datetime.now().timestamp() - path.stat().st_mtime) / 3600.0
-    if age_h > max_age_hours:
-        return {}
-    try:
-        with path.open("rb") as fh:
-            payload = pickle.load(fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("商誉缓存读取失败 %s: %s", path, exc)
-        return {}
-    if not isinstance(payload, dict):
-        return {}
-    version = payload.get("__version__")
-    records = payload.get("__records__")
-    if version != _GOODWILL_CACHE_VERSION or not isinstance(records, dict):
-        log.info("商誉缓存版本不匹配（%s != %s），忽略并重建", version, _GOODWILL_CACHE_VERSION)
-        return {}
-    return records
+    payload = load_versioned_pickle(
+        _cache_path(),
+        _GOODWILL_CACHE_VERSION,
+        max_age_hours,
+        label="商誉",
+    )
+    records = payload.get("__records__") if isinstance(payload, dict) else None
+    return records if isinstance(records, dict) else {}
 
 
 def _save_disk_cache(data: Dict[str, Dict[str, Any]]) -> None:
-    path = _cache_path()
-    try:
-        with path.open("wb") as fh:
-            pickle.dump({"__version__": _GOODWILL_CACHE_VERSION, "__records__": data}, fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("商誉缓存写入失败 %s: %s", path, exc)
+    save_versioned_pickle(
+        _cache_path(),
+        _GOODWILL_CACHE_VERSION,
+        {"__records__": data},
+        label="商誉",
+    )
 
 
 # ==========================================
 # 取数
 # ==========================================
 def _fetch_balance_sheet(symbol: str) -> Any:
-    import akshare as ak  # noqa: PLC0415
+    norm = _norm_code(symbol) or str(symbol).strip()
 
-    return ak.stock_financial_report_sina(stock=symbol, symbol="资产负债表")
+    def _call() -> Any:
+        import akshare as ak  # noqa: PLC0415
+
+        return ak.stock_financial_report_sina(stock=symbol, symbol="资产负债表")
+
+    return get_or_fetch_raw("statement:资产负债表", norm, _call)
 
 
-def fetch_goodwill_detail(code: str, timeout: Optional[int] = None) -> Optional[Dict[str, Any]]:
+def fetch_goodwill_detail(
+    code: str,
+    timeout: Optional[int] = None,
+    use_cache: bool = True,
+) -> Optional[Dict[str, Any]]:
     """取单只股票的商誉 / 净资产明细。
 
     返回 {"code","goodwill","equity","ratio","report_date","source"}；取不到返回 None。
@@ -193,10 +157,10 @@ def fetch_goodwill_detail(code: str, timeout: Optional[int] = None) -> Optional[
         log.debug("不支持的代码前缀，跳过商誉取数 %s", norm)
         return None
 
-    with _CACHE_LOCK:
-        hit = _MEMO.get(norm)
-    if hit is not None:
-        return hit
+    if use_cache:
+        hit = _CACHE.get(norm)
+        if hit is not None:
+            return hit
 
     timeout = timeout if timeout is not None else _call_timeout()
     try:
@@ -250,11 +214,8 @@ def fetch_goodwill_detail(code: str, timeout: Optional[int] = None) -> Optional[
         "source": "sina_balance_sheet",
     }
 
-    with _CACHE_LOCK:
-        _MEMO[norm] = detail
-        cache = _load_disk_cache(_cache_hours())
-        cache[norm] = detail
-        _save_disk_cache(cache)
+    if use_cache:
+        _CACHE.set(norm, detail)
     return detail
 
 
@@ -269,8 +230,7 @@ def get_goodwill_to_equity(code: str, timeout: Optional[int] = None) -> Optional
 
 def clear_cache() -> None:
     """清空进程内缓存（磁盘缓存保留）。"""
-    with _CACHE_LOCK:
-        _MEMO.clear()
+    _CACHE.clear_memory()
 
 
 __all__ = [

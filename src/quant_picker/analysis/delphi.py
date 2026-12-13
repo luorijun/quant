@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -258,6 +259,28 @@ class DelphiEngine:
         self.stock_meta: Dict[str, Dict[str, Any]] = {}
         self.semaphore = asyncio.Semaphore(self.settings.max_concurrency)
 
+    def _complete_json(
+        self,
+        messages: List[Dict[str, str]],
+        tier: str,
+        max_tokens: int,
+        temperature: float,
+        timeout: Optional[int] = None,
+    ) -> Tuple[Dict[str, Any], Any]:
+        """调用 router.complete_json，按签名兼容旧 mock 并透传底层 HTTP timeout。"""
+        fn = self.router.complete_json
+        if timeout is not None:
+            try:
+                params = inspect.signature(fn).parameters
+                supports_timeout = "timeout" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                supports_timeout = False
+            if supports_timeout:
+                return fn(messages, tier, max_tokens, temperature, timeout=timeout)
+        return fn(messages, tier, max_tokens, temperature)
+
     # ---------------------------------------------------------------
     # 对外入口
     # ---------------------------------------------------------------
@@ -403,11 +426,12 @@ class DelphiEngine:
             async with self.semaphore:
                 data, _ = await asyncio.wait_for(
                     asyncio.to_thread(
-                        self.router.complete_json,
+                        self._complete_json,
                         messages,
                         "research_agents",
                         2048,
                         0.3,
+                        self.settings.agent_timeout,
                     ),
                     timeout=self.settings.agent_timeout,
                 )
@@ -529,11 +553,12 @@ class DelphiEngine:
             async with self.semaphore:
                 data, _ = await asyncio.wait_for(
                     asyncio.to_thread(
-                        self.router.complete_json,
+                        self._complete_json,
                         messages,
                         "voting_agents",
                         2048,
                         0.2,
+                        self.settings.agent_timeout,
                     ),
                     timeout=self.settings.agent_timeout,
                 )
@@ -888,11 +913,12 @@ class DelphiEngine:
             async with self.semaphore:
                 data, _ = await asyncio.wait_for(
                     asyncio.to_thread(
-                        self.router.complete_json,
+                        self._complete_json,
                         messages,
                         "voting_agents",
                         4096,
                         0.2,
+                        self.settings.seat_timeout,
                     ),
                     timeout=self.settings.seat_timeout,
                 )

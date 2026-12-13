@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import pickle
 import sys
 from pathlib import Path
@@ -147,7 +148,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     codes = [c.strip() for c in args.codes.split(",") if c.strip()]
-    result = fetch_many(codes, timeout=args.timeout)
+    prev_worker_flag = os.environ.get("QUANT_IS_FETCH_WORKER")
+    os.environ["QUANT_IS_FETCH_WORKER"] = "1"
+    try:
+        result = fetch_many(codes, timeout=args.timeout)
+    finally:
+        if prev_worker_flag is None:
+            os.environ.pop("QUANT_IS_FETCH_WORKER", None)
+        else:
+            os.environ["QUANT_IS_FETCH_WORKER"] = prev_worker_flag
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

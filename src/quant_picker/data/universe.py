@@ -11,13 +11,16 @@ from __future__ import annotations
 
 import logging
 import os
-import pickle
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..config import PROJECT_ROOT, Settings, cache_dir, load_spec, spec_get
+from ._cache import (
+    batch_cache_writes,
+    load_versioned_pickle,
+    save_versioned_pickle,
+)
 from .providers import ProviderRegistry
 
 log = logging.getLogger(__name__)
@@ -302,35 +305,23 @@ def _cache_path(name: str) -> Path:
 
 
 def _load_cache(name: str, max_age_hours: int = 24) -> Dict[str, Dict[str, Any]]:
-    path = _cache_path(name)
-    if not path.exists():
-        return {}
-    age_h = (datetime.now().timestamp() - path.stat().st_mtime) / 3600.0
-    if age_h > max_age_hours:
-        return {}
-    try:
-        with path.open("rb") as fh:
-            payload = pickle.load(fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("缓存读取失败 %s: %s", path, exc)
-        return {}
-    if not isinstance(payload, dict):
-        return {}
-    version = payload.get("__version__")
-    records = payload.get("__records__")
-    if version != _FUNDAMENTALS_CACHE_VERSION or not isinstance(records, dict):
-        log.info("缓存 %s 版本不匹配（%s != %s），忽略并重建", name, version, _FUNDAMENTALS_CACHE_VERSION)
-        return {}
-    return records
+    payload = load_versioned_pickle(
+        _cache_path(name),
+        _FUNDAMENTALS_CACHE_VERSION,
+        max_age_hours,
+        label="",
+    )
+    records = payload.get("__records__") if isinstance(payload, dict) else None
+    return records if isinstance(records, dict) else {}
 
 
 def _save_cache(name: str, data: Dict[str, Dict[str, Any]]) -> None:
-    path = _cache_path(name)
-    try:
-        with path.open("wb") as fh:
-            pickle.dump({"__version__": _FUNDAMENTALS_CACHE_VERSION, "__records__": data}, fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("缓存写入失败 %s: %s", path, exc)
+    save_versioned_pickle(
+        _cache_path(name),
+        _FUNDAMENTALS_CACHE_VERSION,
+        {"__records__": data},
+        label="",
+    )
 
 
 def enrich_fundamentals(
@@ -472,22 +463,23 @@ def enrich_fundamentals(
         return data
 
     done = 0
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futures = {pool.submit(_fetch, code): code for code in to_fetch}
-        for future in as_completed(futures, timeout=timeout * len(to_fetch) + 60):
-            code = futures[future]
-            try:
-                data = future.result(timeout=timeout)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("基本面补全跳过 %s（超时或失败）: %s", code, exc)
-                continue
-            result[code] = data
-            cache[code] = data
-            done += 1
-            if done % 20 == 0:
-                log.info("  基本面补全进度 %d/%d", done, len(to_fetch))
-                if use_cache:
-                    _save_cache("fundamentals", cache)
+    with batch_cache_writes(flush_every=20):
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            futures = {pool.submit(_fetch, code): code for code in to_fetch}
+            for future in as_completed(futures, timeout=timeout * len(to_fetch) + 60):
+                code = futures[future]
+                try:
+                    data = future.result(timeout=timeout)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("基本面补全跳过 %s（超时或失败）: %s", code, exc)
+                    continue
+                result[code] = data
+                cache[code] = data
+                done += 1
+                if done % 20 == 0:
+                    log.info("  基本面补全进度 %d/%d", done, len(to_fetch))
+                    if use_cache:
+                        _save_cache("fundamentals", cache)
 
     if use_cache and done:
         _save_cache("fundamentals", cache)

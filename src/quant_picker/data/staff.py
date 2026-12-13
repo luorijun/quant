@@ -16,19 +16,20 @@
 from __future__ import annotations
 
 import logging
-import os
-import pickle
-import threading
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from ._cache import (
+    VersionedRecordCache,
+    load_versioned_pickle,
+    save_versioned_pickle,
+)
+from ._utils import cache_hours, call_timeout, norm_code as _norm_code
 
 log = logging.getLogger(__name__)
 
 _DEFAULT_CACHE_HOURS = 24
 _STAFF_CACHE_VERSION = 1
-_CACHE_LOCK = threading.Lock()
-_MEMO: Dict[str, Dict[str, Any]] = {}
 
 _F10_BASE = "https://emweb.securities.eastmoney.com/PC_HSF10/OperationsRequired/PageAjax"
 
@@ -42,13 +43,6 @@ _HEADERS = {
 }
 
 
-def _norm_code(code: Any) -> Optional[str]:
-    digits = "".join(ch for ch in str(code or "").strip() if ch.isdigit())
-    if len(digits) > 6:
-        digits = digits[-6:]
-    return digits if len(digits) == 6 else None
-
-
 def _market_prefix(code: str) -> Optional[str]:
     if code.startswith(("6", "5", "9")):
         return "SH"
@@ -60,10 +54,7 @@ def _market_prefix(code: str) -> Optional[str]:
 
 
 def _call_timeout(default: int = 15) -> int:
-    try:
-        return int(os.environ.get("QUANT_STAFF_TIMEOUT", default))
-    except (TypeError, ValueError):
-        return default
+    return call_timeout(default, env_var="QUANT_STAFF_TIMEOUT")
 
 
 # ==========================================
@@ -78,38 +69,35 @@ def _cache_path() -> Path:
 
 
 def _cache_hours() -> int:
-    try:
-        return int(os.environ.get("QUANT_STAFF_CACHE_HOURS", _DEFAULT_CACHE_HOURS))
-    except (TypeError, ValueError):
-        return _DEFAULT_CACHE_HOURS
+    return cache_hours("QUANT_STAFF_CACHE_HOURS", _DEFAULT_CACHE_HOURS)
+
+
+_CACHE = VersionedRecordCache(
+    _cache_path,
+    _STAFF_CACHE_VERSION,
+    _cache_hours,
+    label="员工人数",
+)
 
 
 def _load_disk_cache(max_age_hours: int) -> Dict[str, Dict[str, Any]]:
-    path = _cache_path()
-    if not path.exists():
-        return {}
-    age_h = (datetime.now().timestamp() - path.stat().st_mtime) / 3600.0
-    if age_h > max_age_hours:
-        return {}
-    try:
-        with path.open("rb") as fh:
-            payload = pickle.load(fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("员工人数缓存读取失败 %s: %s", path, exc)
-        return {}
-    if not isinstance(payload, dict) or payload.get("__version__") != _STAFF_CACHE_VERSION:
-        return {}
-    records = payload.get("__records__")
+    payload = load_versioned_pickle(
+        _cache_path(),
+        _STAFF_CACHE_VERSION,
+        max_age_hours,
+        label="员工人数",
+    )
+    records = payload.get("__records__") if isinstance(payload, dict) else None
     return records if isinstance(records, dict) else {}
 
 
 def _save_disk_cache(data: Dict[str, Dict[str, Any]]) -> None:
-    path = _cache_path()
-    try:
-        with path.open("wb") as fh:
-            pickle.dump({"__version__": _STAFF_CACHE_VERSION, "__records__": data}, fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("员工人数缓存写入失败 %s: %s", path, exc)
+    save_versioned_pickle(
+        _cache_path(),
+        _STAFF_CACHE_VERSION,
+        {"__records__": data},
+        label="员工人数",
+    )
 
 
 # ==========================================
@@ -214,31 +202,19 @@ def get_staff_detail(
     if not norm:
         return None
     if use_cache:
-        with _CACHE_LOCK:
-            hit = _MEMO.get(norm)
+        hit = _CACHE.get(norm)
         if hit is not None:
-            return hit
-        disk = _load_disk_cache(_cache_hours())
-        hit = disk.get(norm)
-        if hit is not None:
-            with _CACHE_LOCK:
-                _MEMO[norm] = hit
             return hit
 
     detail = fetch_staff_detail(norm, timeout=timeout)
     if detail is not None and use_cache:
-        with _CACHE_LOCK:
-            _MEMO[norm] = detail
-            cache = _load_disk_cache(_cache_hours())
-            cache[norm] = detail
-            _save_disk_cache(cache)
+        _CACHE.set(norm, detail)
     return detail
 
 
 def clear_cache() -> None:
     """清空进程内缓存（磁盘缓存保留）。"""
-    with _CACHE_LOCK:
-        _MEMO.clear()
+    _CACHE.clear_memory()
 
 
 __all__ = ["fetch_staff_detail", "get_staff_detail", "clear_cache"]

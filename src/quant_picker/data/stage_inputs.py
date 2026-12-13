@@ -24,12 +24,23 @@
 from __future__ import annotations
 
 import logging
-import os
-import pickle
-import threading
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from ._cache import (
+    VersionedRecordCache,
+    get_or_fetch_raw,
+    load_versioned_pickle,
+    save_versioned_pickle,
+)
+from ._utils import (
+    cache_hours,
+    call_timeout as _call_timeout,
+    norm_code as _norm_code,
+    parse_float as _num,
+    pick_column as _pick_column,
+    prefixed_code as _prefixed,
+)
 
 log = logging.getLogger(__name__)
 
@@ -38,8 +49,6 @@ _DEFAULT_CACHE_HOURS = 24
 # v1 = 营收/资本开支/合同负债/人工成本
 # v2 = 增加员工人数与人员增速（东财 F10 STAFF_NUM，公开直取）
 _STAGE_INPUTS_CACHE_VERSION = 2
-_CACHE_LOCK = threading.Lock()
-_MEMO: Dict[str, Dict[str, Any]] = {}
 
 # 新浪报表里科目名的不同写法（各家模板有出入）
 _CAPEX_COLUMNS = (
@@ -58,62 +67,10 @@ _PREPAID_COLUMNS = ("合同负债",)
 # ==========================================
 # 基础工具
 # ==========================================
-def _call_timeout(default: int = 25) -> int:
-    try:
-        return int(os.environ.get("QUANT_DATA_TIMEOUT", default))
-    except (TypeError, ValueError):
-        return default
-
-
 def _run(func: Any, timeout: int, label: str) -> Any:
     from .providers import run_with_timeout
 
     return run_with_timeout(func, timeout, label=label)
-
-
-def _num(value: Any) -> Optional[float]:
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value) if value == value else None
-    text = str(value).strip().replace(",", "")
-    if not text or text.lower() in {"nan", "none", "-", "--"}:
-        return None
-    try:
-        number = float(text)
-    except ValueError:
-        return None
-    return number if number == number else None
-
-
-def _norm_code(code: Any) -> Optional[str]:
-    digits = "".join(ch for ch in str(code or "").strip() if ch.isdigit())
-    if len(digits) > 6:
-        digits = digits[-6:]
-    return digits if len(digits) == 6 else None
-
-
-def _prefixed(code: str) -> Optional[str]:
-    norm = _norm_code(code)
-    if not norm:
-        return None
-    if norm.startswith(("6", "5", "9")):
-        return f"sh{norm}"
-    if norm.startswith(("0", "2", "3")):
-        return f"sz{norm}"
-    return None
-
-
-def _pick_column(columns: Any, candidates: Tuple[str, ...], keyword: Optional[str] = None) -> Optional[str]:
-    names = {str(c).strip(): c for c in columns}
-    for candidate in candidates:
-        if candidate in names:
-            return names[candidate]
-    if keyword:
-        for name, col in names.items():
-            if keyword in name:
-                return col
-    return None
 
 
 # ==========================================
@@ -128,56 +85,60 @@ def _cache_path() -> Path:
 
 
 def _cache_hours() -> int:
-    try:
-        return int(os.environ.get("QUANT_STAGE_INPUTS_CACHE_HOURS", _DEFAULT_CACHE_HOURS))
-    except (TypeError, ValueError):
-        return _DEFAULT_CACHE_HOURS
+    return cache_hours("QUANT_STAGE_INPUTS_CACHE_HOURS", _DEFAULT_CACHE_HOURS)
+
+
+_CACHE = VersionedRecordCache(
+    _cache_path,
+    _STAGE_INPUTS_CACHE_VERSION,
+    _cache_hours,
+    label="阶段输入",
+)
 
 
 def _load_disk_cache(max_age_hours: int) -> Dict[str, Dict[str, Any]]:
-    path = _cache_path()
-    if not path.exists():
-        return {}
-    age_h = (datetime.now().timestamp() - path.stat().st_mtime) / 3600.0
-    if age_h > max_age_hours:
-        return {}
-    try:
-        with path.open("rb") as fh:
-            payload = pickle.load(fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("阶段输入缓存读取失败 %s: %s", path, exc)
-        return {}
-    if not isinstance(payload, dict):
-        return {}
-    if payload.get("__version__") != _STAGE_INPUTS_CACHE_VERSION:
-        log.info("阶段输入缓存版本不匹配，忽略并重建")
-        return {}
-    records = payload.get("__records__")
+    payload = load_versioned_pickle(
+        _cache_path(),
+        _STAGE_INPUTS_CACHE_VERSION,
+        max_age_hours,
+        label="阶段输入",
+    )
+    records = payload.get("__records__") if isinstance(payload, dict) else None
     return records if isinstance(records, dict) else {}
 
 
 def _save_disk_cache(data: Dict[str, Dict[str, Any]]) -> None:
-    path = _cache_path()
-    try:
-        with path.open("wb") as fh:
-            pickle.dump({"__version__": _STAGE_INPUTS_CACHE_VERSION, "__records__": data}, fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("阶段输入缓存写入失败 %s: %s", path, exc)
+    save_versioned_pickle(
+        _cache_path(),
+        _STAGE_INPUTS_CACHE_VERSION,
+        {"__records__": data},
+        label="阶段输入",
+    )
 
 
 # ==========================================
 # 取数
 # ==========================================
 def _fetch_abstract(symbol: str) -> Any:
-    import akshare as ak  # noqa: PLC0415
+    norm = _norm_code(symbol) or str(symbol).strip()
 
-    return ak.stock_financial_abstract(symbol=symbol)
+    def _call() -> Any:
+        import akshare as ak  # noqa: PLC0415
+
+        return ak.stock_financial_abstract(symbol=norm)
+
+    return get_or_fetch_raw("abstract", norm, _call)
 
 
 def _fetch_statement(symbol: str, statement: str) -> Any:
-    import akshare as ak  # noqa: PLC0415
+    norm = _norm_code(symbol) or str(symbol).strip()
 
-    return ak.stock_financial_report_sina(stock=symbol, symbol=statement)
+    def _call() -> Any:
+        import akshare as ak  # noqa: PLC0415
+
+        return ak.stock_financial_report_sina(stock=symbol, symbol=statement)
+
+    return get_or_fetch_raw(f"statement:{statement}", norm, _call)
 
 
 def _period_columns(df: Any) -> List[str]:
@@ -410,31 +371,19 @@ def get_stage_inputs(
     if not norm:
         return None
     if use_cache:
-        with _CACHE_LOCK:
-            hit = _MEMO.get(norm)
+        hit = _CACHE.get(norm)
         if hit is not None:
-            return hit
-        disk = _load_disk_cache(_cache_hours())
-        hit = disk.get(norm)
-        if hit is not None:
-            with _CACHE_LOCK:
-                _MEMO[norm] = hit
             return hit
 
     detail = fetch_stage_inputs(norm, timeout=timeout)
     if detail is not None and use_cache:
-        with _CACHE_LOCK:
-            _MEMO[norm] = detail
-            cache = _load_disk_cache(_cache_hours())
-            cache[norm] = detail
-            _save_disk_cache(cache)
+        _CACHE.set(norm, detail)
     return detail
 
 
 def clear_cache() -> None:
     """清空进程内缓存（磁盘缓存保留）。"""
-    with _CACHE_LOCK:
-        _MEMO.clear()
+    _CACHE.clear_memory()
 
 
 __all__ = [

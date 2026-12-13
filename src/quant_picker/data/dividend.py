@@ -21,20 +21,27 @@
 from __future__ import annotations
 
 import logging
-import os
-import pickle
 import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from ._cache import (
+    VersionedRecordCache,
+    load_versioned_pickle,
+    save_versioned_pickle,
+)
+from ._utils import (
+    cache_hours,
+    call_timeout as _call_timeout,
+    parse_float as _num,
+)
 
 log = logging.getLogger(__name__)
 
 _DEFAULT_CACHE_HOURS = 24
 # 磁盘缓存版本：字段结构变化时递增，旧缓存直接忽略重建
 _DIVIDEND_CACHE_VERSION = 1
-_CACHE_LOCK = threading.Lock()
-_MEMO: Dict[str, Dict[str, Any]] = {}
 
 # 新浪分红页用 pandas.read_html 解析，解析器非线程安全，逐股调用串行化
 _DIVIDEND_LOCK = threading.Lock()
@@ -48,35 +55,11 @@ _DEFAULT_WINDOW_DAYS = 365
 # ==========================================
 # 基础工具
 # ==========================================
-def _call_timeout(default: int = 25) -> int:
-    """单次调用超时上限（秒）。QUANT_DATA_TIMEOUT 统一覆盖。"""
-    try:
-        return int(os.environ.get("QUANT_DATA_TIMEOUT", default))
-    except (TypeError, ValueError):
-        return default
-
-
 def _run(func: Any, timeout: int, label: str) -> Any:
     """带超时保护的调用（复用 providers.run_with_timeout，延迟导入避免循环依赖）。"""
     from .providers import run_with_timeout
 
     return run_with_timeout(func, timeout, label=label)
-
-
-def _num(value: Any) -> Optional[float]:
-    """解析数值；空值/非数字返回 None。"""
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value) if value == value else None
-    text = str(value).strip().replace(",", "")
-    if not text or text.lower() in {"nan", "none", "-", "--"}:
-        return None
-    try:
-        number = float(text)
-    except ValueError:
-        return None
-    return number if number == number else None
 
 
 def _to_date(value: Any) -> Optional[date]:
@@ -110,56 +93,40 @@ def _cache_path() -> Path:
 
 
 def _cache_hours() -> int:
-    try:
-        return int(os.environ.get("QUANT_DIVIDEND_CACHE_HOURS", _DEFAULT_CACHE_HOURS))
-    except (TypeError, ValueError):
-        return _DEFAULT_CACHE_HOURS
+    return cache_hours("QUANT_DIVIDEND_CACHE_HOURS", _DEFAULT_CACHE_HOURS)
+
+
+_CACHE = VersionedRecordCache(
+    _cache_path,
+    _DIVIDEND_CACHE_VERSION,
+    _cache_hours,
+    label="股息",
+)
 
 
 def _load_disk_cache(max_age_hours: int) -> Dict[str, Dict[str, Any]]:
-    path = _cache_path()
-    if not path.exists():
-        return {}
-    age_h = (datetime.now().timestamp() - path.stat().st_mtime) / 3600.0
-    if age_h > max_age_hours:
-        return {}
-    try:
-        with path.open("rb") as fh:
-            payload = pickle.load(fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("股息缓存读取失败 %s: %s", path, exc)
-        return {}
-    if not isinstance(payload, dict):
-        return {}
-    version = payload.get("__version__")
-    records = payload.get("__records__")
-    if version != _DIVIDEND_CACHE_VERSION or not isinstance(records, dict):
-        log.info("股息缓存版本不匹配（%s != %s），忽略并重建", version, _DIVIDEND_CACHE_VERSION)
-        return {}
-    return records
+    payload = load_versioned_pickle(
+        _cache_path(),
+        _DIVIDEND_CACHE_VERSION,
+        max_age_hours,
+        label="股息",
+    )
+    records = payload.get("__records__") if isinstance(payload, dict) else None
+    return records if isinstance(records, dict) else {}
 
 
 def _save_disk_cache(data: Dict[str, Dict[str, Any]]) -> None:
-    path = _cache_path()
-    try:
-        with path.open("wb") as fh:
-            pickle.dump({"__version__": _DIVIDEND_CACHE_VERSION, "__records__": data}, fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("股息缓存写入失败 %s: %s", path, exc)
+    save_versioned_pickle(
+        _cache_path(),
+        _DIVIDEND_CACHE_VERSION,
+        {"__records__": data},
+        label="股息",
+    )
 
 
 def _load_cached_detail(code: str) -> Optional[Dict[str, Any]]:
     """取缓存的分红明细（进程内优先，其次磁盘）。"""
-    with _CACHE_LOCK:
-        hit = _MEMO.get(code)
-    if hit is not None:
-        return hit
-    disk = _load_disk_cache(_cache_hours())
-    hit = disk.get(code)
-    if hit is not None:
-        with _CACHE_LOCK:
-            _MEMO[code] = hit
-    return hit
+    return _CACHE.get(code)
 
 
 # ==========================================
@@ -352,11 +319,7 @@ def get_dividend_detail(
     }
 
     if use_cache:
-        with _CACHE_LOCK:
-            _MEMO[norm] = detail
-            cache = _load_disk_cache(_cache_hours())
-            cache[norm] = detail
-            _save_disk_cache(cache)
+        _CACHE.set(norm, detail)
     return detail
 
 
@@ -387,8 +350,7 @@ def get_dividend_yield(
 
 def clear_cache() -> None:
     """清空进程内缓存（磁盘缓存保留）。"""
-    with _CACHE_LOCK:
-        _MEMO.clear()
+    _CACHE.clear_memory()
 
 
 __all__ = [

@@ -19,8 +19,9 @@ from __future__ import annotations
 import csv
 import io
 import logging
-import os
-from typing import Any, List, Optional
+from typing import List, Optional
+
+from ._utils import call_timeout as _call_timeout, parse_float as _num
 
 log = logging.getLogger(__name__)
 
@@ -36,13 +37,6 @@ _BOND_COLUMNS = {
 }
 
 
-def _call_timeout(default: int = 25) -> int:
-    try:
-        return int(os.environ.get("QUANT_DATA_TIMEOUT", default))
-    except (TypeError, ValueError):
-        return default
-
-
 def to_decimal(indicator: str, value: Optional[float]) -> Optional[float]:
     """百分数转小数。"""
     if value is None:
@@ -50,21 +44,6 @@ def to_decimal(indicator: str, value: Optional[float]) -> Optional[float]:
     if indicator.endswith(_PERCENT_SUFFIXES):
         return value / 100.0
     return value
-
-
-def _num(value: Any) -> Optional[float]:
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value) if value == value else None
-    text = str(value).strip()
-    if not text or text in {".", "-", "--"} or text.lower() in {"nan", "none"}:
-        return None
-    try:
-        number = float(text)
-    except ValueError:
-        return None
-    return number if number == number else None
 
 
 # ==========================================

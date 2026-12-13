@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -25,6 +26,8 @@ _CNINFO_LOCK = threading.Lock()
 
 from ..config import Settings
 from ..errors import DataRateLimitError
+from ._cache import atomic_pickle_dump, get_or_fetch_raw
+from ._utils import norm_code
 from .hengsheng import HengshengClient, bars_to_dataframe, mcode_tools_available, _quote_price
 
 log = logging.getLogger(__name__)
@@ -65,17 +68,92 @@ class DataTimeout(TimeoutError):
     """数据源调用超时。"""
 
 
-def run_with_timeout(func: Any, timeout: float, default: Any = None, label: str = "") -> Any:
-    """在守护线程里执行 func，最多等 timeout 秒。
+_THREAD_LOCAL = threading.local()
 
-    akshare / requests 内部不少调用没设超时，遇到被黑洞的数据源会长时间挂起；
-    这里用 daemon 线程兜住，超时抛 DataTimeout，不拖垮整条流水线。
-    """
-    import threading
 
+class _PoolTask:
+    __slots__ = ("func", "deadline", "done", "cancelled", "value", "error")
+
+    def __init__(self, func: Callable[[], Any], deadline: float) -> None:
+        self.func = func
+        self.deadline = deadline
+        self.done = threading.Event()
+        self.cancelled = False
+        self.value: Any = None
+        self.error: Optional[BaseException] = None
+
+
+def _default_io_pool_size() -> int:
+    try:
+        return max(16, int(os.environ.get("QUANT_IO_POOL_SIZE", "32")))
+    except (TypeError, ValueError):
+        return 32
+
+
+class _DaemonWorkerPool:
+    """有界守护线程池：复用空闲守护线程、支持取消未开始排队任务、进程退出不阻塞。"""
+
+    def __init__(self, max_workers: Optional[int] = None) -> None:
+        self._explicit_max = max(1, int(max_workers)) if max_workers is not None else None
+        self._queue: queue.Queue[_PoolTask] = queue.Queue()
+        self._lock = threading.Lock()
+        self._workers: List[threading.Thread] = []
+        self._in_flight = 0
+
+    @property
+    def max_workers(self) -> int:
+        return self._explicit_max if self._explicit_max is not None else _default_io_pool_size()
+
+    def _worker_loop(self) -> None:
+        while True:
+            task = self._queue.get()
+            try:
+                if task.cancelled:
+                    continue
+                _THREAD_LOCAL.deadline = task.deadline
+                try:
+                    task.value = task.func()
+                except BaseException as exc:  # noqa: BLE001
+                    task.error = exc
+                finally:
+                    _THREAD_LOCAL.deadline = None
+            finally:
+                with self._lock:
+                    self._in_flight -= 1
+                task.done.set()
+
+    def submit(self, func: Callable[[], Any], deadline: float) -> _PoolTask:
+        task = _PoolTask(func, deadline)
+        with self._lock:
+            self._workers = [t for t in self._workers if t.is_alive()]
+            self._in_flight += 1
+            if self._in_flight > len(self._workers) and len(self._workers) < self.max_workers:
+                idx = len(self._workers) + 1
+                thread = threading.Thread(
+                    target=self._worker_loop,
+                    daemon=True,
+                    name=f"data-io-{idx}",
+                )
+                self._workers.append(thread)
+                thread.start()
+            self._queue.put(task)
+        return task
+
+
+_IO_POOL = _DaemonWorkerPool()
+
+
+def _run_in_isolated_daemon_thread(
+    func: Callable[[], Any],
+    timeout: float,
+    default: Any,
+    label: str,
+) -> Any:
+    """回退到独立 daemon 线程（仅用于池内嵌套且显式要求更短超时的场景）。"""
     box: Dict[str, Any] = {"value": default, "error": None}
 
     def _runner() -> None:
+        _THREAD_LOCAL.deadline = None
         try:
             box["value"] = func()
         except Exception as exc:  # noqa: BLE001
@@ -89,6 +167,39 @@ def run_with_timeout(func: Any, timeout: float, default: Any = None, label: str 
     if box["error"] is not None:
         raise box["error"]
     return box["value"]
+
+
+def run_with_timeout(
+    func: Any,
+    timeout: float,
+    default: Any = None,
+    label: str = "",
+    pool: Optional[_DaemonWorkerPool] = None,
+) -> Any:
+    """在复用的守护线程池里执行 func，最多等 timeout 秒。
+
+    akshare / requests 内部不少调用没设超时，遇到被黑洞的数据源会长时间挂起；
+    这里复用 daemon 线程池兜住，超时抛 DataTimeout，不拖垮整条流水线；
+    池内嵌套调用时按剩余预算就地执行或走独立 daemon 线程，防止池内饥饿死锁。
+    """
+    import time  # noqa: PLC0415
+
+    outer_deadline: Optional[float] = getattr(_THREAD_LOCAL, "deadline", None)
+    if outer_deadline is not None:
+        remaining = outer_deadline - time.monotonic()
+        if remaining <= float(timeout) + 0.5:
+            return func()
+        return _run_in_isolated_daemon_thread(func, float(timeout), default, label)
+
+    target_pool = pool or _IO_POOL
+    deadline = time.monotonic() + float(timeout)
+    task = target_pool.submit(func, deadline)
+    if not task.done.wait(float(timeout)):
+        task.cancelled = True
+        raise DataTimeout(f"数据源调用超时（{timeout}s）: {label}")
+    if task.error is not None:
+        raise task.error
+    return task.value
 
 
 class Provider:
@@ -336,10 +447,13 @@ class BaostockHistoryProvider(Provider):
         with BaostockHistoryProvider._lock:
             # Baostock 自己的 socket 不设超时，靠全局默认值；
             # 实测个别代码会卡满 30 秒才报错，把整批拖死。
-            # 这里临时收紧到 8 秒，失败就交给后面的 akshare 通道。
-            previous_timeout = socket.getdefaulttimeout()
+            # 仅在独立抓取子进程（fetch_worker）中临时收紧到 8 秒，
+            # 避免在 Web 多线程主进程中污染并发请求（如 LLM 调用）的全局 socket 超时。
+            in_worker = os.environ.get("QUANT_IS_FETCH_WORKER") == "1"
+            previous_timeout = socket.getdefaulttimeout() if in_worker else None
             try:
-                socket.setdefaulttimeout(float(os.environ.get("QUANT_BAOSTOCK_TIMEOUT", "8")))
+                if in_worker:
+                    socket.setdefaulttimeout(float(os.environ.get("QUANT_BAOSTOCK_TIMEOUT", "8")))
                 lg = bs.login()
                 try:
                     rs = bs.query_history_k_data_plus(
@@ -356,7 +470,8 @@ class BaostockHistoryProvider(Provider):
                 finally:
                     bs.logout()
             finally:
-                socket.setdefaulttimeout(previous_timeout)
+                if in_worker:
+                    socket.setdefaulttimeout(previous_timeout)
         if not rows:
             return None
         df = pd.DataFrame(
@@ -540,8 +655,13 @@ class AkshareFundamentalsProvider(Provider):
         import akshare as ak  # noqa: PLC0415
 
         out: Dict[str, Any] = {}
+        norm = norm_code(code) or str(code).strip()
         try:
-            df = ak.stock_financial_abstract(symbol=code)
+            df = get_or_fetch_raw(
+                "abstract",
+                norm,
+                lambda: ak.stock_financial_abstract(symbol=norm),
+            )
         except Exception as exc:  # noqa: BLE001
             log.debug("stock_financial_abstract 失败(%s): %s", code, exc)
             return out
@@ -1382,12 +1502,9 @@ class ProviderRegistry:
         return self._load_history_cache(code)
 
     def _save_history_cache(self, code: str, df) -> None:
-        import pickle
-
         path = self._history_cache_file(code)
         try:
-            with path.open("wb") as fh:
-                pickle.dump(df, fh)
+            atomic_pickle_dump(path, df)
         except Exception as exc:  # noqa: BLE001
             log.debug("历史行情缓存写入失败 %s: %s", path, exc)
 

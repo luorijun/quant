@@ -19,12 +19,22 @@
 from __future__ import annotations
 
 import logging
-import os
-import pickle
-import threading
-from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+from ._cache import (
+    VersionedRecordCache,
+    get_or_fetch_raw,
+    load_versioned_pickle,
+    save_versioned_pickle,
+)
+from ._utils import (
+    cache_hours,
+    call_timeout as _call_timeout,
+    norm_code,
+    parse_float as _num,
+    pick_column as _pick_column,
+)
 
 log = logging.getLogger(__name__)
 
@@ -33,8 +43,6 @@ _DEFAULT_CACHE_HOURS = 24
 # v2 = 补上 fcf_indicator / total_shares_source（缓存命中时就地重算）
 # v3 = 总股本口径改为「同源总市值/现价 -> 东财总股本 -> 深市名录」，并加金融行业口径保护
 _CASHFLOW_CACHE_VERSION = 3
-_CACHE_LOCK = threading.Lock()
-_MEMO: Dict[str, Dict[str, Any]] = {}
 
 # 财务摘要里优先使用「每股企业自由现金流量」，其次「每股股东自由现金流量」
 _FCF_INDICATORS = ("每股企业自由现金流量", "每股股东自由现金流量")
@@ -63,32 +71,10 @@ _FINANCIAL_INDUSTRY_KEYWORDS = (
 # ==========================================
 # 基础工具
 # ==========================================
-def _call_timeout(default: int = 25) -> int:
-    try:
-        return int(os.environ.get("QUANT_DATA_TIMEOUT", default))
-    except (TypeError, ValueError):
-        return default
-
-
 def _run(func: Any, timeout: int, label: str) -> Any:
     from .providers import run_with_timeout
 
     return run_with_timeout(func, timeout, label=label)
-
-
-def _num(value: Any) -> Optional[float]:
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value) if value == value else None
-    text = str(value).strip().replace(",", "")
-    if not text or text.lower() in {"nan", "none", "-", "--"}:
-        return None
-    try:
-        number = float(text)
-    except ValueError:
-        return None
-    return number if number == number else None
 
 
 # ==========================================
@@ -103,42 +89,35 @@ def _cache_path() -> Path:
 
 
 def _cache_hours() -> int:
-    try:
-        return int(os.environ.get("QUANT_CASHFLOW_CACHE_HOURS", _DEFAULT_CACHE_HOURS))
-    except (TypeError, ValueError):
-        return _DEFAULT_CACHE_HOURS
+    return cache_hours("QUANT_CASHFLOW_CACHE_HOURS", _DEFAULT_CACHE_HOURS)
+
+
+_CACHE = VersionedRecordCache(
+    _cache_path,
+    _CASHFLOW_CACHE_VERSION,
+    _cache_hours,
+    label="FCF",
+)
 
 
 def _load_disk_cache(max_age_hours: int) -> Dict[str, Dict[str, Any]]:
-    path = _cache_path()
-    if not path.exists():
-        return {}
-    age_h = (datetime.now().timestamp() - path.stat().st_mtime) / 3600.0
-    if age_h > max_age_hours:
-        return {}
-    try:
-        with path.open("rb") as fh:
-            payload = pickle.load(fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("FCF 缓存读取失败 %s: %s", path, exc)
-        return {}
-    if not isinstance(payload, dict):
-        return {}
-    version = payload.get("__version__")
-    records = payload.get("__records__")
-    if version != _CASHFLOW_CACHE_VERSION or not isinstance(records, dict):
-        log.info("FCF 缓存版本不匹配（%s != %s），忽略并重建", version, _CASHFLOW_CACHE_VERSION)
-        return {}
-    return records
+    payload = load_versioned_pickle(
+        _cache_path(),
+        _CASHFLOW_CACHE_VERSION,
+        max_age_hours,
+        label="FCF",
+    )
+    records = payload.get("__records__") if isinstance(payload, dict) else None
+    return records if isinstance(records, dict) else {}
 
 
 def _save_disk_cache(data: Dict[str, Dict[str, Any]]) -> None:
-    path = _cache_path()
-    try:
-        with path.open("wb") as fh:
-            pickle.dump({"__version__": _CASHFLOW_CACHE_VERSION, "__records__": data}, fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("FCF 缓存写入失败 %s: %s", path, exc)
+    save_versioned_pickle(
+        _cache_path(),
+        _CASHFLOW_CACHE_VERSION,
+        {"__records__": data},
+        label="FCF",
+    )
 
 
 # ==========================================
@@ -193,9 +172,14 @@ def resolve_total_shares(
 
 
 def _fetch_abstract(code: str) -> Any:
-    import akshare as ak  # noqa: PLC0415
+    norm = norm_code(code) or str(code).strip()
 
-    return ak.stock_financial_abstract(symbol=code)
+    def _call() -> Any:
+        import akshare as ak  # noqa: PLC0415
+
+        return ak.stock_financial_abstract(symbol=norm)
+
+    return get_or_fetch_raw("abstract", norm, _call)
 
 
 def fetch_per_share_fcf(code: str, timeout: Optional[int] = None) -> Tuple[Optional[float], Optional[str], Optional[str]]:
@@ -228,24 +212,15 @@ def fetch_per_share_fcf(code: str, timeout: Optional[int] = None) -> Tuple[Optio
 
 
 def _fetch_cash_flow_statement(code: str) -> Any:
-    import akshare as ak  # noqa: PLC0415
-
-    norm = str(code).strip().zfill(6)
+    norm = norm_code(code) or str(code).strip().zfill(6)
     market = "sh" if norm.startswith(("6", "5", "9")) else "sz"
-    return ak.stock_financial_report_sina(stock=f"{market}{norm}", symbol="现金流量表")
 
+    def _call() -> Any:
+        import akshare as ak  # noqa: PLC0415
 
-def _pick_column(columns: Any, candidates: Tuple[str, ...], keyword: Optional[str] = None) -> Optional[str]:
-    """按候选名精确匹配，再按关键词模式兜底（不同公司的报表模板列名有出入）。"""
-    names = {str(c).strip(): c for c in columns}
-    for candidate in candidates:
-        if candidate in names:
-            return names[candidate]
-    if keyword:
-        for name, col in names.items():
-            if keyword in name:
-                return col
-    return None
+        return ak.stock_financial_report_sina(stock=f"{market}{norm}", symbol="现金流量表")
+
+    return get_or_fetch_raw("statement:现金流量表", norm, _call)
 
 
 def is_financial(code: str) -> bool:
@@ -293,16 +268,7 @@ def fetch_statement_fcf(code: str, timeout: Optional[int] = None) -> Tuple[Optio
 
 def _load_cached_detail(code: str) -> Optional[Dict[str, Any]]:
     """取缓存的 FCF 明细（进程内优先，其次磁盘）。"""
-    with _CACHE_LOCK:
-        hit = _MEMO.get(code)
-    if hit is not None:
-        return hit
-    disk = _load_disk_cache(_cache_hours())
-    hit = disk.get(code)
-    if hit is not None:
-        with _CACHE_LOCK:
-            _MEMO[code] = hit
-    return hit
+    return _CACHE.get(code)
 
 
 def get_free_cash_flow_detail(
@@ -416,11 +382,7 @@ def get_free_cash_flow_detail(
     }
 
     if use_cache:
-        with _CACHE_LOCK:
-            _MEMO[norm] = detail
-            cache = _load_disk_cache(_cache_hours())
-            cache[norm] = detail
-            _save_disk_cache(cache)
+        _CACHE.set(norm, detail)
     return detail
 
 
@@ -449,8 +411,7 @@ def get_free_cash_flow(
 
 def clear_cache() -> None:
     """清空进程内缓存（磁盘缓存保留）。"""
-    with _CACHE_LOCK:
-        _MEMO.clear()
+    _CACHE.clear_memory()
 
 
 __all__ = [

@@ -28,12 +28,12 @@ from __future__ import annotations
 import csv
 import io
 import logging
-import os
-import pickle
 import threading
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from ._cache import load_versioned_pickle, save_versioned_pickle
+from ._utils import cache_hours, parse_float as _num
 
 log = logging.getLogger(__name__)
 
@@ -59,10 +59,7 @@ _PIZZINT_LOOKBACK = 3
 # 基础工具
 # ==========================================
 def _cache_hours(default: int = _DEFAULT_CACHE_HOURS) -> int:
-    try:
-        return int(os.environ.get("QUANT_MACRO_CACHE_HOURS", default))
-    except (TypeError, ValueError):
-        return default
+    return cache_hours("QUANT_MACRO_CACHE_HOURS", default)
 
 
 def _cache_path(name: str) -> Path:
@@ -74,48 +71,21 @@ def _cache_path(name: str) -> Path:
 
 
 def _load_disk_cache(name: str, max_age_hours: int) -> Optional[Dict[str, Any]]:
-    path = _cache_path(name)
-    if not path.exists():
-        return None
-    age_h = (datetime.now().timestamp() - path.stat().st_mtime) / 3600.0
-    if age_h > max_age_hours:
-        return None
-    try:
-        with path.open("rb") as fh:
-            payload = pickle.load(fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("宏观缓存读取失败 %s: %s", path, exc)
-        return None
-    if not isinstance(payload, dict):
-        return None
-    if payload.get("__version__") != _MACRO_CACHE_VERSION:
-        log.info("宏观缓存 %s 版本不匹配，忽略并重建", name)
-        return None
-    return payload
+    return load_versioned_pickle(
+        _cache_path(name),
+        _MACRO_CACHE_VERSION,
+        max_age_hours,
+        label="宏观",
+    )
 
 
 def _save_disk_cache(name: str, payload: Dict[str, Any]) -> None:
-    path = _cache_path(name)
-    try:
-        with path.open("wb") as fh:
-            pickle.dump({"__version__": _MACRO_CACHE_VERSION, **payload}, fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("宏观缓存写入失败 %s: %s", path, exc)
-
-
-def _num(value: Any) -> Optional[float]:
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value) if value == value else None
-    text = str(value).strip().replace(",", "")
-    if not text or text.lower() in {"nan", "none", "-", "--"}:
-        return None
-    try:
-        number = float(text)
-    except ValueError:
-        return None
-    return number if number == number else None
+    save_versioned_pickle(
+        _cache_path(name),
+        _MACRO_CACHE_VERSION,
+        payload,
+        label="宏观",
+    )
 
 
 # ==========================================

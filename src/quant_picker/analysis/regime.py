@@ -87,10 +87,9 @@ def _cached_frame(name: str, fetch, ttl_hours: float):
     if frame is None or getattr(frame, "empty", True):
         return None
     try:
-        import pickle  # noqa: PLC0415
+        from ..data._cache import atomic_pickle_dump  # noqa: PLC0415
 
-        with path.open("wb") as fh:
-            pickle.dump(frame, fh)
+        atomic_pickle_dump(path, frame)
         log.info("regime 缓存已写入: %s", path)
     except Exception as exc:  # noqa: BLE001
         log.warning("regime 缓存写入失败 %s: %s", name, exc)

@@ -21,13 +21,20 @@ from __future__ import annotations
 
 import logging
 import os
-import pickle
 import re
 import threading
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+from ._cache import load_versioned_pickle, save_versioned_pickle
+from ._utils import (
+    cache_hours,
+    call_timeout as _call_timeout,
+    norm_code as _norm_code,
+    parse_float,
+)
 
 log = logging.getLogger(__name__)
 
@@ -71,18 +78,6 @@ class ListingInfo:
 # ==========================================
 # 解析辅助
 # ==========================================
-def _norm_code(value: Any) -> Optional[str]:
-    """把 "sh600519" / "600519.SH" / "600519" 统一成 6 位数字代码。"""
-    if value is None:
-        return None
-    digits = "".join(ch for ch in str(value).strip() if ch.isdigit())
-    if len(digits) > 6:
-        digits = digits[-6:]
-    if len(digits) != 6:
-        return None
-    return digits
-
-
 def normalize_industry(value: Any) -> Optional[str]:
     """去掉证监会分类代码前缀；空值返回 None。"""
     if value is None:
@@ -115,25 +110,7 @@ def normalize_date(value: Any) -> Optional[str]:
 
 def _norm_shares(value: Any) -> Optional[float]:
     """总股本/流通股本：带千分位的字符串或数字。"""
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value) if value == value else None
-    text = str(value).strip().replace(",", "").replace("，", "")
-    if not text or text.lower() in {"nan", "none", "-", "--"}:
-        return None
-    try:
-        return float(text)
-    except ValueError:
-        return None
-
-
-def _call_timeout(default: int = 25) -> int:
-    """单次调用超时上限（秒）。QUANT_DATA_TIMEOUT 统一覆盖，未设置时用通道默认值。"""
-    try:
-        return int(os.environ.get("QUANT_DATA_TIMEOUT", default))
-    except (TypeError, ValueError):
-        return default
+    return parse_float(value)
 
 
 def _bulk_timeout(default: int = 90) -> int:
@@ -167,42 +144,31 @@ def _cache_path() -> Path:
 
 
 def _cache_hours() -> int:
-    try:
-        return int(os.environ.get("QUANT_LISTING_CACHE_HOURS", _DEFAULT_CACHE_HOURS))
-    except (TypeError, ValueError):
-        return _DEFAULT_CACHE_HOURS
+    return cache_hours("QUANT_LISTING_CACHE_HOURS", _DEFAULT_CACHE_HOURS)
 
 
 def _load_disk_cache(max_age_hours: int) -> Optional[Dict[str, ListingInfo]]:
-    path = _cache_path()
-    if not path.exists():
+    payload = load_versioned_pickle(
+        _cache_path(),
+        _LISTING_CACHE_VERSION,
+        max_age_hours,
+        label="名录",
+    )
+    if payload is None:
         return None
-    age_h = (datetime.now().timestamp() - path.stat().st_mtime) / 3600.0
-    if age_h > max_age_hours:
-        return None
-    try:
-        with path.open("rb") as fh:
-            payload = pickle.load(fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("名录缓存读取失败 %s: %s", path, exc)
-        return None
-    if not isinstance(payload, dict):
-        return None
-    version = payload.get("__version__")
     records = payload.get("__records__")
-    if version != _LISTING_CACHE_VERSION or not isinstance(records, dict):
-        log.info("名录缓存版本不匹配（%s != %s），忽略并重建", version, _LISTING_CACHE_VERSION)
+    if not isinstance(records, dict):
         return None
     return {str(k): v for k, v in records.items() if isinstance(v, ListingInfo)}
 
 
 def _save_disk_cache(table: Dict[str, ListingInfo]) -> None:
-    path = _cache_path()
-    try:
-        with path.open("wb") as fh:
-            pickle.dump({"__version__": _LISTING_CACHE_VERSION, "__records__": table}, fh)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("名录缓存写入失败 %s: %s", path, exc)
+    save_versioned_pickle(
+        _cache_path(),
+        _LISTING_CACHE_VERSION,
+        {"__records__": table},
+        label="名录",
+    )
 
 
 # ==========================================
