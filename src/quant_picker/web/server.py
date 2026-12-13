@@ -158,7 +158,7 @@ class NoCacheStaticFiles(StaticFiles):
         return response
 
 
-def _banner(host: str, port: int) -> None:
+def _banner(host: str, port: int, log_path: Optional[Path] = None) -> None:
     """启动横幅（print 只在这里用）。"""
     url = f"http://{host}:{port}/"
     print("=" * 62)
@@ -167,6 +167,8 @@ def _banner(host: str, port: int) -> None:
     print(f"  AI 策略平台: {url}platform")
     print(f"  静态目录: {STATIC_DIR}")
     print(f"  接口文档: http://{host}:{port}/api/docs")
+    if log_path is not None:
+        print(f"  开发日志: {log_path}")
     print("=" * 62, flush=True)
 
 
@@ -182,9 +184,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--log-level", default="info", help="日志级别（默认 info）")
     args = parser.parse_args(argv)
 
-    logging.basicConfig(
-        level=os.environ.get("QUANT_LOG_LEVEL", args.log_level).upper(),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    load_dotenv_if_present()
+
+    from ..logging_setup import configure_logging  # noqa: PLC0415
+
+    log_path = configure_logging(
+        "web", level=os.environ.get("QUANT_LOG_LEVEL", args.log_level).upper()
     )
 
     # 系统配了本地代理但代理进程没跑时，改走直连，
@@ -196,27 +201,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception:  # noqa: BLE001
         pass
 
-    _banner(args.host, args.port)
+    _banner(args.host, args.port, log_path=log_path)
 
     import uvicorn
+
+    run_kwargs: Dict[str, Any] = {
+        "host": args.host,
+        "port": args.port,
+        "log_level": "info",
+    }
+    if log_path is not None:
+        run_kwargs["log_config"] = None
 
     if args.reload:
         # reload 模式需要用导入字符串，工厂函数在子进程里重建应用
         uvicorn.run(
             "quant_picker.web.server:create_app",
             factory=True,
-            host=args.host,
-            port=args.port,
-            log_level="info",
             reload=True,
+            **run_kwargs,
         )
     else:
-        uvicorn.run(
-            create_app(),
-            host=args.host,
-            port=args.port,
-            log_level="info",
-        )
+        uvicorn.run(create_app(), **run_kwargs)
     return 0
 
 

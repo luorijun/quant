@@ -58,10 +58,10 @@ def fetch_bond_rate(indicator: str, timeout: Optional[int] = None) -> Optional[f
     if col is None:
         return None
 
-    import akshare as ak  # noqa: PLC0415
+    from quant_picker.data._akshare_compat import fetch_bond_zh_us_rate  # noqa: PLC0415
 
     try:
-        df = ak.bond_zh_us_rate()
+        df = fetch_bond_zh_us_rate()
     except Exception as exc:  # noqa: BLE001
         log.warning("bond_zh_us_rate 取数失败: %s", exc)
         return None

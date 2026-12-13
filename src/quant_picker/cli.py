@@ -159,9 +159,11 @@ def cmd_screen(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args(argv)
 
-    logging.basicConfig(
-        level=args.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-    )
+    from .config import load_dotenv_if_present  # noqa: PLC0415
+    from .logging_setup import configure_logging  # noqa: PLC0415
+
+    load_dotenv_if_present()
+    configure_logging("screen", level=args.log_level)
     payload = asyncio.run(_screen(args))
     if args.out:
         out_path = Path(args.out)

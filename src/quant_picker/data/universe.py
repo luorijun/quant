@@ -494,11 +494,12 @@ def _main_net_outflow_5d(code: str) -> Optional[float]:
     实测优先，不可达时回落到成交额方向代理。保留函数仅作兼容。
     """
     try:
-        import akshare as ak
         import pandas as pd  # noqa: PLC0415
 
+        from quant_picker.data._akshare_compat import fetch_individual_fund_flow  # noqa: PLC0415
+
         market = "sh" if code.startswith(("6", "5")) else "sz"
-        df = ak.stock_individual_fund_flow(stock=code, market=market)
+        df = fetch_individual_fund_flow(code, market=market)
         if df is None or df.empty:
             return None
         net_col = next((c for c in df.columns if "主力净流入-净额" in str(c)), None)

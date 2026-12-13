@@ -216,9 +216,9 @@ def _fetch_cash_flow_statement(code: str) -> Any:
     market = "sh" if norm.startswith(("6", "5", "9")) else "sz"
 
     def _call() -> Any:
-        import akshare as ak  # noqa: PLC0415
+        from quant_picker.data._akshare_compat import fetch_financial_report_sina  # noqa: PLC0415
 
-        return ak.stock_financial_report_sina(stock=f"{market}{norm}", symbol="现金流量表")
+        return fetch_financial_report_sina(f"{market}{norm}", "现金流量表")
 
     return get_or_fetch_raw("statement:现金流量表", norm, _call)
 

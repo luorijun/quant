@@ -132,9 +132,9 @@ def _fetch_balance_sheet(symbol: str) -> Any:
     norm = _norm_code(symbol) or str(symbol).strip()
 
     def _call() -> Any:
-        import akshare as ak  # noqa: PLC0415
+        from quant_picker.data._akshare_compat import fetch_financial_report_sina  # noqa: PLC0415
 
-        return ak.stock_financial_report_sina(stock=symbol, symbol="资产负债表")
+        return fetch_financial_report_sina(symbol, "资产负债表")
 
     return get_or_fetch_raw("statement:资产负债表", norm, _call)
 

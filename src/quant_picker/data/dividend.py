@@ -226,13 +226,11 @@ def fetch_price(code: str, timeout: Optional[int] = None) -> Optional[float]:
         log.debug("东财盘口取价失败 %s: %s", code, exc)
 
     try:
-        import akshare as ak  # noqa: PLC0415
+        from quant_picker.data._akshare_compat import fetch_latest_close_price  # noqa: PLC0415
 
-        hist = ak.stock_zh_a_hist(symbol=code, period="daily", adjust="qfq")
-        if hist is not None and not hist.empty and "收盘" in hist.columns:
-            price = _num(hist["收盘"].iloc[-1])
-            if price and price > 0:
-                return price
+        price = fetch_latest_close_price(code)
+        if price and price > 0:
+            return price
     except Exception as exc:  # noqa: BLE001
         log.debug("日线收盘兜底取价失败 %s: %s", code, exc)
     return None

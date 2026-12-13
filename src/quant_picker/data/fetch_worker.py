@@ -143,9 +143,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--log-level", default="WARNING")
     args = parser.parse_args(argv)
 
-    logging.basicConfig(
-        level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-    )
+    from ..config import load_dotenv_if_present  # noqa: PLC0415
+    from ..logging_setup import configure_logging  # noqa: PLC0415
+
+    load_dotenv_if_present()
+    configure_logging("worker", level=args.log_level, overwrite=False)
 
     codes = [c.strip() for c in args.codes.split(",") if c.strip()]
     prev_worker_flag = os.environ.get("QUANT_IS_FETCH_WORKER")

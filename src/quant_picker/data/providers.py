@@ -58,10 +58,10 @@ def _safe_float(value: Any) -> Optional[float]:
 
 def _fetch_em_main_flow(code: str) -> Any:
     """东财个股主力资金流明细（实测通道）。"""
-    import akshare as ak  # noqa: PLC0415
+    from quant_picker.data._akshare_compat import fetch_individual_fund_flow  # noqa: PLC0415
 
     market = "sh" if code.startswith(("6", "5")) else "sz"
-    return ak.stock_individual_fund_flow(stock=code, market=market)
+    return fetch_individual_fund_flow(code, market=market)
 
 
 class DataTimeout(TimeoutError):
@@ -398,18 +398,16 @@ class AkshareRealtimeProvider(Provider):
         except Exception as exc:  # noqa: BLE001
             log.debug("akshare stock_zh_a_spot_em 失败(%s): %s", code, exc)
 
-        # 3) 兜底：日线最后一根收盘价（东方财富快照接口不可达时的降级）
+        # 3) 兜底：近 30 日日线最后一根收盘价（快照接口不可达时的降级）
         #    来源标签明确标注为 hist_last，便于识别这不是真正的实时价
         try:
-            hist = ak.stock_zh_a_hist(
-                symbol=code, period="daily", adjust="qfq"
-            )
-            if hist is not None and not hist.empty and "收盘" in hist.columns:
-                price = _safe_float(hist["收盘"].iloc[-1])
-                if price:
-                    return RealtimeQuote(code=code, price=price, source=f"{self.name}:hist_last")
+            from quant_picker.data._akshare_compat import fetch_latest_close_price  # noqa: PLC0415
+
+            price = fetch_latest_close_price(code)
+            if price:
+                return RealtimeQuote(code=code, price=price, source=f"{self.name}:hist_last")
         except Exception as exc:  # noqa: BLE001
-            log.debug("akshare stock_zh_a_hist 兜底失败(%s): %s", code, exc)
+            log.debug("akshare 日线收盘兜底失败(%s): %s", code, exc)
 
         return None
 
@@ -526,38 +524,15 @@ class AkshareHistoryProvider(Provider):
             return False
 
     def fetch_history(self, code: str, start: str, end: str):
-        import akshare as ak  # noqa: PLC0415
-        import pandas as pd  # noqa: PLC0415
+        from quant_picker.data._akshare_compat import fetch_zh_a_hist  # noqa: PLC0415
 
-        df = ak.stock_zh_a_hist(
-            symbol=code,
+        return fetch_zh_a_hist(
+            code=code,
+            start_date=start,
+            end_date=end,
             period="daily",
-            start_date=start.replace("-", ""),
-            end_date=end.replace("-", ""),
             adjust="qfq",
         )
-        if df is None or df.empty:
-            return None
-        df = df.rename(
-            columns={
-                "日期": "date",
-                "开盘": "open",
-                "最高": "high",
-                "最低": "low",
-                "收盘": "close",
-                "成交量": "volume",
-                "成交额": "amount",
-                "换手率": "turn",
-                "涨跌幅": "pct_chg",
-            }
-        )
-        if "date" not in df.columns:
-            return None
-        df["date"] = pd.to_datetime(df["date"])
-        for col in ("open", "high", "low", "close", "volume", "amount", "turn", "pct_chg"):
-            if col in df.columns:
-                df[col] = pd.to_numeric(df[col], errors="coerce")
-        return df.sort_values("date").reset_index(drop=True)
 
 
 # ==========================================
@@ -1970,21 +1945,9 @@ class ProviderRegistry:
         return df
 
     def _snapshot_akshare(self):
-        import akshare as ak  # noqa: PLC0415
+        from quant_picker.data._akshare_compat import fetch_zh_a_spot_snapshot  # noqa: PLC0415
 
-        df = None
-        try:
-            df = ak.stock_zh_a_spot_em()
-        except Exception as exc:  # noqa: BLE001
-            log.warning("akshare stock_zh_a_spot_em 失败: %s", exc)
-        if df is None or df.empty:
-            try:
-                df = ak.stock_zh_a_spot()
-            except Exception as exc:  # noqa: BLE001
-                log.warning("akshare stock_zh_a_spot 失败: %s", exc)
-        if df is None or df.empty:
-            return None
-        return df
+        return fetch_zh_a_spot_snapshot()
 
     def _snapshot_code_list(self):
         """最弱降级：只拿到全市场代码与名称（无 PE/价格）。

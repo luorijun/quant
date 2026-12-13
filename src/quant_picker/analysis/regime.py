@@ -118,16 +118,10 @@ def _sina_index_symbol(symbol: str) -> str:
 
 
 def _fetch_index_daily(symbol: str):
-    """中证指数日线（新浪源，ak.stock_zh_index_daily）。"""
-    import akshare as ak  # noqa: PLC0415
+    """中证指数日线（新浪源优先，腾讯兜底）。"""
+    from quant_picker.data._akshare_compat import fetch_zh_index_daily  # noqa: PLC0415
 
-    df = ak.stock_zh_index_daily(symbol=_sina_index_symbol(symbol))
-    if df is None or df.empty:
-        return None
-    df = df[["date", "close"]].copy()
-    df["date"] = df["date"].astype(str)
-    df["close"] = df["close"].astype(float)
-    return df.sort_values("date").reset_index(drop=True)
+    return fetch_zh_index_daily(_sina_index_symbol(symbol))
 
 
 def _fetch_index_pe(index_name: str):
