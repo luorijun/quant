@@ -42,10 +42,10 @@ def _empty_payload() -> dict:
 def test_empty_run_keeps_previous_result():
     payload, should_save = resolve_result_payload(_empty_payload(), _good_payload())
     assert should_save is False
-    assert payload["reports"][0]["ticker"] == "601088"
-    assert payload.get("stale") is True
+    assert payload["task_id"] == "t-empty"
+    assert payload["reports"] == []
     notes = payload["summary"]["notes"]
-    assert any("没有产出结果" in n for n in notes)
+    assert any("未覆盖" in n for n in notes)
 
 
 def test_non_empty_run_overwrites_previous():

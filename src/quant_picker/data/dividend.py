@@ -296,9 +296,7 @@ def get_dividend_detail(
 
     notes: List[str] = []
     if total_mv is None:
-        total_mv = fetch_total_mv(norm, timeout=timeout)
-    if total_mv is None:
-        notes.append("总市值不可得，股息率按「每股分红 / 现价」口径计算")
+        notes.append("股息率按「每股分红 / 现价」口径计算")
     elif total_shares:
         implied = dps_ttm * total_shares / total_mv
         notes.append(f"总市值交叉校验：总股本口径股息率 {implied:.4f}")

@@ -1,20 +1,16 @@
-"""MODULE 3: 德尔菲单股重研（15 研究 + 席位投票）。
+"""MODULE 3: 德尔菲单股重研（15 研究 + 攻防自适应席位投票）。
 
 规约 core_pipeline.step_2_research_and_voting:
-    agents: "15 Research + 6 Seats (offensive/defensive packs chosen by regime routing) + 6 Auxiliary + Chair"
+    agents: "15 Research + Regime-routed Seats (offensive/defensive packs + shared chanlun)"
     prompt_injection: "Inject [Stage Classifier Output] into voting agents' context."
-    consensus_logic: "Delphi >= 0.75, max 5 rounds. Median of buy/sell zones."
+    consensus_logic: "Dimension statistics -> Strong/Medium/Weak consensus -> at most 2 rounds."
 
-三条硬约束：
-1. 单 agent 超时 60s -> confidence=0.0 并丢弃该节点（不阻塞整体）。
-2. 阶段分类结果注入投票 agent，上下文与阶段相关指标优先。
-3. 共识未达 0.75 时最多重跑 5 轮；区间取中位数。
-
-攻防自适应改造（方案 F11）：
-* 投票席位从「代码里写死的人格」改成 ``config/seats/*.md`` 独立文件，
-  按 ``regime_state`` 做状态路由（中间两态两包都跑，按权重合成）；
-* 确定性计算（regime_state / 筛子阈值 / 风险预算 / 对冲比例）与 LLM 判断严格分离；
-* 未带 ``invalidation`` 的结论一律 ``confidence=0``（由 contracts/schemas.py 强制）。
+硬约束：
+1. 单节点超时丢弃该节点；研究层全败或首轮无有效席位时 fail-fast 中止（不做无价值兜底）。
+2. 鉴权失败 (AuthError) / 触发限流 (DataRateLimitError) 立即向上传播，不继续空转重试。
+3. 阶段分类结果注入席位提示词（未归类 stage_id=None 时明确按通用口径分析，不注入错误阶段偏置）。
+4. 确定性计算（regime_state / 缠论结构 / 风险预算 / 对冲比例）与 LLM 判断严格分离；
+   未带 ``invalidation`` 的结论一律 ``confidence=0``（由 contracts/schemas.py 强制）。
 """
 
 from __future__ import annotations
@@ -23,29 +19,13 @@ import asyncio
 import inspect
 import json
 import logging
-import os
 import statistics
-import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..config import Settings, load_spec, spec_get
-from ..errors import DataRateLimitError, QuantPickerError
-from ..schemas import (
-    AgentResearchOutput,
-    DelphiResult,
-    FinalJudgment,
-    StageId,
-    VoteOutput,
-    Zone,
-)
-from ..contracts.schemas import (
-    HedgePlan,
-    PriceZone,
-    RegimeState,
-    RiskBudget,
-    SeatOpinion,
-    SeatOutput,
-)
+from ..errors import AuthError, DataRateLimitError, QuantPickerError
+from ..schemas import AgentResearchOutput, StageId
+from ..contracts.schemas import HedgePlan, PriceZone, RegimeState, RiskBudget, SeatOpinion
 from . import seats as seat_loader
 from .hedge import select as hedge_select
 
@@ -72,54 +52,6 @@ RESEARCH_ROLES: List[Dict[str, str]] = [
     {"id": "R15", "name": "宏观敏感度", "focus": "利率、汇率、商品价格对其现金流的弹性"},
 ]
 
-# ==========================================
-# 投票席位（方案 F11 §7.1）
-#
-# 人格与状态约束的唯一真相源 = config/seats/*.md（见 analysis/seats/loader.py）。
-# 这里的常量只是**默认路由**；实际路由从 config/agent_spec.yaml 的 seat_routing 读，
-# 代码里不写 if-else 路由树。
-# ==========================================
-VOTING_SEATS_BY_PACK: Dict[str, List[str]] = {
-    "offensive": ["serenity", "leopold", "livermore"],
-    "defensive": ["buffett", "munger", "graham"],
-    "shared": ["chanlun"],
-}
-# 辅助 6 席（保留旧口径，不带人格）：growth / skeptic / risk / momentum_quant / industry / liquidity_macro
-AUXILIARY_VOTERS: List[str] = [
-    "growth",
-    "skeptic",
-    "risk",
-    "momentum_quant",
-    "industry",
-    "liquidity_macro",
-]
-CHAIR = "chair"
-
-# 辅助席沿用旧投票 agent 的提示词（V04–V09），合成主席 V10 单独处理。
-AUXILIARY_ROLES: List[Dict[str, str]] = [
-    {"id": "V04", "name": "成长派", "bias": "growth"},
-    {"id": "V05", "name": "空头怀疑者", "bias": "skeptic"},
-    {"id": "V06", "name": "风控官", "bias": "risk"},
-    {"id": "V07", "name": "量化因子", "bias": "momentum_quant"},
-    {"id": "V08", "name": "行业专家", "bias": "industry"},
-    {"id": "V09", "name": "宏观择时", "bias": "liquidity_macro"},
-]
-
-# 遗留的 10 票投票组（防守型流水线仍在用；攻防新链路走上面的席位路由）
-VOTING_ROLES: List[Dict[str, str]] = [
-    {"id": "V01", "name": "巴菲特式质量价值", "bias": "quality"},
-    {"id": "V02", "name": "芒格式逆向", "bias": "contrarian"},
-    {"id": "V03", "name": "格雷厄姆深度价值", "bias": "deep_value"},
-    {"id": "V04", "name": "成长派", "bias": "growth"},
-    {"id": "V05", "name": "空头怀疑者", "bias": "skeptic"},
-    {"id": "V06", "name": "风控官", "bias": "risk"},
-    {"id": "V07", "name": "量化因子", "bias": "quant"},
-    {"id": "V08", "name": "行业专家", "bias": "industry"},
-    {"id": "V09", "name": "宏观择时", "bias": "macro"},
-    {"id": "V10", "name": "合成主席", "bias": "chair"},
-]
-
-# ==========================================
 # 事实白名单（方案附录 A 第 1 条）
 #
 # 只把**内核真的算得出来的字段**交给 LLM，避免模型凭空造数。
@@ -210,7 +142,7 @@ STAGE_METRIC_PRIORITY: Dict[int, List[str]] = {
 }
 
 
-def _safe_float(value: Any, default: float = 0.0) -> float:
+def _safe_float(value: Any, default: Optional[float] = 0.0) -> Optional[float]:
     try:
         out = float(value)
     except (TypeError, ValueError):
@@ -242,7 +174,7 @@ def _median(values: List[float]) -> float:
 
 
 class DelphiEngine:
-    """德尔菲引擎：15 研究 agent + 10 投票 agent。"""
+    """德尔菲引擎：15 研究 agent + 攻防自适应席位投票。"""
 
     def __init__(
         self,
@@ -282,108 +214,12 @@ class DelphiEngine:
         return fn(messages, tier, max_tokens, temperature)
 
     # ---------------------------------------------------------------
-    # 对外入口
-    # ---------------------------------------------------------------
-    async def run(
-        self,
-        ticker: str,
-        stage_context: int,
-        fundamentals: Optional[Dict[str, Any]] = None,
-        price: Optional[float] = None,
-        market: str = "cn",
-    ) -> DelphiResult:
-        """执行完整德尔流程。若配置了外部 15+10 引擎则优先调用外部实现。"""
-        if self.settings.external_delphi_enabled and self.settings.external_delphi_entrypoint:
-            try:
-                return await self._run_external(ticker, stage_context, fundamentals, price)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("外部德尔菲引擎失败(%s)，回退本地实现: %s", ticker, exc)
-
-        fundamentals = fundamentals or {}
-        price = price if price is not None else _safe_float(fundamentals.get("price"))
-
-        max_rounds = 5
-        consensus_threshold = 0.75
-
-        research: List[AgentResearchOutput] = []
-        votes: List[VoteOutput] = []
-        consensus = 0.0
-        rounds = 0
-        warnings: List[str] = []
-
-        for round_index in range(max_rounds):
-            rounds = round_index + 1
-            research = await self._run_research(ticker, stage_context, fundamentals, price)
-            votes = await self._run_voting(ticker, stage_context, fundamentals, price, research)
-            consensus = self._consensus(votes)
-            log.info("%s 第 %d 轮共识度 %.3f", ticker, rounds, consensus)
-            if consensus >= consensus_threshold:
-                break
-            if not votes:
-                break
-
-        if not votes:
-            warnings.append("无有效投票（可能全部超时或 LLM 不可用），已回退到确定性估值")
-            fallback = self._fallback_valuation(ticker, fundamentals, price, stage_context)
-            fallback.rounds = rounds
-            fallback.warnings.extend(warnings)
-            return fallback
-
-        buy_low = _median([v.buy_low for v in votes])
-        buy_high = _median([v.buy_high for v in votes])
-        sell_low = _median([v.sell_low for v in votes])
-        sell_high = _median([v.sell_high for v in votes])
-        stop_loss = _median([v.stop_loss for v in votes])
-        judgment = self._aggregate_judgment(votes)
-        confidence = min(1.0, consensus * (sum(v.confidence for v in votes) / max(len(votes), 1)))
-
-        return DelphiResult(
-            ticker=ticker,
-            stage_id=stage_context,
-            rounds=rounds,
-            consensus_score=consensus,
-            judgment=judgment,
-            confidence=confidence,
-            buy_zone=Zone(low=min(buy_low, buy_high), high=max(buy_low, buy_high)),
-            sell_zone=Zone(low=min(sell_low, sell_high), high=max(sell_low, sell_high)),
-            stop_loss=stop_loss,
-            research_outputs=research,
-            votes=votes,
-            warnings=warnings,
-            source="local",
-        )
-
-    # ---------------------------------------------------------------
-    # 外部引擎
-    # ---------------------------------------------------------------
-    async def _run_external(
-        self,
-        ticker: str,
-        stage_context: int,
-        fundamentals: Optional[Dict[str, Any]],
-        price: Optional[float],
-    ) -> DelphiResult:
-        entry = self.settings.external_delphi_entrypoint
-        module_name, _, func_name = entry.partition(":")
-        if not func_name:
-            module_name, _, func_name = entry.rpartition(".")
-        module = __import__(module_name, fromlist=[func_name])
-        func = getattr(module, func_name)
-        timeout = int(spec_get(self.spec, "core_pipeline.external_delphi.timeout", 300))
-        payload = await asyncio.wait_for(
-            asyncio.to_thread(func, ticker, stage_context, fundamentals, price), timeout=timeout
-        )
-        if isinstance(payload, DelphiResult):
-            return payload
-        return DelphiResult(**payload)
-
-    # ---------------------------------------------------------------
     # 研究 agent
     # ---------------------------------------------------------------
     async def _run_research(
         self,
         ticker: str,
-        stage_context: int,
+        stage_context: Optional[int],
         fundamentals: Dict[str, Any],
         price: Optional[float],
     ) -> List[AgentResearchOutput]:
@@ -395,6 +231,8 @@ class DelphiEngine:
         outputs: List[AgentResearchOutput] = []
         for role, res in zip(RESEARCH_ROLES, results):
             if isinstance(res, BaseException):
+                if isinstance(res, (AuthError, DataRateLimitError)):
+                    raise res
                 log.warning("研究 agent %s(%s) 失败: %s", role["id"], role["name"], res)
                 continue
             if res is not None:
@@ -405,7 +243,7 @@ class DelphiEngine:
         self,
         role: Dict[str, str],
         ticker: str,
-        stage_context: int,
+        stage_context: Optional[int],
         fundamentals: Dict[str, Any],
         price: Optional[float],
     ) -> Optional[AgentResearchOutput]:
@@ -414,7 +252,7 @@ class DelphiEngine:
             {
                 "role": "system",
                 "content": (
-                    "你是防守型量化选股系统中的研究 agent。"
+                    "你是量化选股系统中的研究 agent。"
                     f"你的角色是「{role['name']}」，关注点：{role['focus']}。"
                     "只输出 JSON：{\"score\": 0~1 看多程度, \"confidence\": 0~1, \"evidence_list\": [字符串证据]}。"
                     "没有证据就把 confidence 设为 0，不要编造数字。"
@@ -438,7 +276,7 @@ class DelphiEngine:
         except asyncio.TimeoutError:
             log.warning("研究 agent %s 超时 %ss，丢弃该节点", role["id"], self.settings.agent_timeout)
             return None
-        except DataRateLimitError:
+        except (AuthError, DataRateLimitError):
             raise
         except QuantPickerError as exc:
             log.warning("研究 agent %s 调用失败: %s", role["id"], exc)
@@ -449,8 +287,8 @@ class DelphiEngine:
 
         return AgentResearchOutput(
             agent_id=role["id"],
-            score=max(0.0, min(1.0, _safe_float(data.get("score"), 0.0))),
-            confidence=max(0.0, min(1.0, _safe_float(data.get("confidence"), 0.0))),
+            score=max(0.0, min(1.0, _safe_float(data.get("score"), 0.0) or 0.0)),
+            confidence=max(0.0, min(1.0, _safe_float(data.get("confidence"), 0.0) or 0.0)),
             evidence_list=[str(e) for e in (data.get("evidence_list") or [])][:10],
             stage_context=stage_context,
             role=role["name"],
@@ -460,12 +298,17 @@ class DelphiEngine:
         self,
         role: Dict[str, str],
         ticker: str,
-        stage_context: int,
+        stage_context: Optional[int],
         fundamentals: Dict[str, Any],
         price: Optional[float],
     ) -> str:
-        guidance = STAGE_GUIDANCE.get(stage_context, "")
-        priorities = ", ".join(STAGE_METRIC_PRIORITY.get(stage_context, []))
+        if stage_context is None:
+            stage_line = "[Stage Classifier Output] 未归类（stage_id=None，无产业阶段偏置，按通用基本面/估值/技术口径评估）"
+            priorities = "pe_ttm, pb, roe_3yr, debt_ratio, dividend_yield, fcf, rev_growth"
+        else:
+            guidance = STAGE_GUIDANCE.get(stage_context, "")
+            priorities = ", ".join(STAGE_METRIC_PRIORITY.get(stage_context, []))
+            stage_line = f"[Stage Classifier Output] stage_id={stage_context}。{guidance}"
         facts = {
             k: v
             for k, v in fundamentals.items()
@@ -473,220 +316,17 @@ class DelphiEngine:
         }
         return (
             f"标的：{ticker}\n当前价：{price}\n"
-            f"[Stage Classifier Output] stage_id={stage_context}。{guidance}\n"
+            f"{stage_line}\n"
             f"该阶段优先指标：{priorities}\n"
             f"可用数据（可能为空，不要臆造）：{json.dumps(facts, ensure_ascii=False, default=str)}\n"
             f"请从「{role['name']}」角度评估，evidence_list 只写你能从数据或常识性事实支撑的条目。"
-        )
-
-    # ---------------------------------------------------------------
-    # 投票 agent
-    # ---------------------------------------------------------------
-    async def _run_voting(
-        self,
-        ticker: str,
-        stage_context: int,
-        fundamentals: Dict[str, Any],
-        price: Optional[float],
-        research: List[AgentResearchOutput],
-    ) -> List[VoteOutput]:
-        research_digest = "\n".join(
-            f"- [{r.agent_id} {r.role}] score={r.score:.2f} conf={r.confidence:.2f} "
-            f"{'; '.join(r.evidence_list[:3])}"
-            for r in research
-        ) or "- 无可用研究结论（可能全部超时）"
-        tasks = [
-            self._vote_one(role, ticker, stage_context, fundamentals, price, research_digest)
-            for role in VOTING_ROLES
-        ]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        votes: List[VoteOutput] = []
-        for role, res in zip(VOTING_ROLES, results):
-            if isinstance(res, BaseException):
-                log.warning("投票 agent %s(%s) 失败: %s", role["id"], role["name"], res)
-                continue
-            if res is not None:
-                votes.append(res)
-        return votes
-
-    async def _vote_one(
-        self,
-        role: Dict[str, str],
-        ticker: str,
-        stage_context: int,
-        fundamentals: Dict[str, Any],
-        price: Optional[float],
-        research_digest: str,
-    ) -> Optional[VoteOutput]:
-        guidance = STAGE_GUIDANCE.get(stage_context, "")
-        priorities = ", ".join(STAGE_METRIC_PRIORITY.get(stage_context, []))
-        facts = {
-            k: v
-            for k, v in fundamentals.items()
-            if k in FACTS_WHITELIST and v is not None
-        }
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "你是防守型量化选股系统中的投票 agent，"
-                    f"人格设定：{role['name']}（倾向 {role['bias']}）。"
-                    "只输出 JSON：{\"buy_low\": 数字, \"buy_high\": 数字, \"sell_low\": 数字, "
-                    "\"sell_high\": 数字, \"stop_loss\": 数字, \"judgment\": "
-                    "\"undervalued|fairly_valued|overvalued\", \"confidence\": 0~1, \"rationale\": \"一句话\"}。"
-                    "价格必须是数字，无法判断时给 confidence=0。"
-                ),
-            },
-            {
-                "role": "user",
-                "content": (
-                    f"标的：{ticker}\n当前价：{price}\n"
-                    f"[Stage Classifier Output] stage_id={stage_context}。{guidance}\n"
-                    f"该阶段优先指标：{priorities}\n"
-                    f"数据：{json.dumps(facts, ensure_ascii=False, default=str)}\n"
-                    f"研究结论汇总：\n{research_digest}\n"
-                    "请给出你的买卖区间与止损。"
-                ),
-            },
-        ]
-        try:
-            async with self.semaphore:
-                data, _ = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        self._complete_json,
-                        messages,
-                        "voting_agents",
-                        2048,
-                        0.2,
-                        self.settings.agent_timeout,
-                    ),
-                    timeout=self.settings.agent_timeout,
-                )
-        except asyncio.TimeoutError:
-            log.warning("投票 agent %s 超时，丢弃该节点", role["id"])
-            return None
-        except DataRateLimitError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            log.warning("投票 agent %s 调用失败: %s", role["id"], exc)
-            return None
-
-        buy_low = _safe_float(data.get("buy_low"))
-        buy_high = _safe_float(data.get("buy_high"))
-        sell_low = _safe_float(data.get("sell_low"))
-        sell_high = _safe_float(data.get("sell_high"))
-        stop_loss = _safe_float(data.get("stop_loss"))
-        if buy_high < buy_low:
-            buy_low, buy_high = buy_high, buy_low
-        if sell_high < sell_low:
-            sell_low, sell_high = sell_high, sell_low
-
-        judgment_raw = str(data.get("judgment", "fairly_valued")).lower()
-        try:
-            judgment = FinalJudgment(judgment_raw)
-        except ValueError:
-            judgment = FinalJudgment.FAIRLY_VALUED
-
-        return VoteOutput(
-            voter_id=role["id"],
-            buy_low=buy_low,
-            buy_high=buy_high,
-            sell_low=sell_low,
-            sell_high=sell_high,
-            stop_loss=stop_loss,
-            judgment=judgment,
-            confidence=max(0.0, min(1.0, _safe_float(data.get("confidence")))),
-            rationale=str(data.get("rationale", ""))[:300],
-        )
-
-    # ---------------------------------------------------------------
-    # 共识
-    # ---------------------------------------------------------------
-    @staticmethod
-    def _consensus(votes: List[VoteOutput]) -> float:
-        """共识度：1 - 买卖中枢的归一化四分位距。样本不足 3 票按 0.5 折算。"""
-        if not votes:
-            return 0.0
-        mids = [(v.buy_low + v.buy_high) / 2 for v in votes if (v.buy_low or v.buy_high)]
-        if len(mids) < 3:
-            return 0.5 * len(mids) / 3.0
-        mids.sort()
-        median = statistics.median(mids)
-        if median <= 0:
-            return 0.0
-        q1 = mids[int(len(mids) * 0.25)]
-        q3 = mids[int(len(mids) * 0.75)]
-        dispersion = (q3 - q1) / median
-        score = max(0.0, min(1.0, 1.0 - dispersion))
-        return score
-
-    @staticmethod
-    def _aggregate_judgment(votes: List[VoteOutput]) -> FinalJudgment:
-        """按票数加权多数决（信心作为权重）。"""
-        if not votes:
-            return FinalJudgment.FAIRLY_VALUED
-        weights: Dict[FinalJudgment, float] = {}
-        for vote in votes:
-            weights[vote.judgment] = weights.get(vote.judgment, 0.0) + max(vote.confidence, 0.01)
-        return max(weights.items(), key=lambda kv: kv[1])[0]
-
-    # ---------------------------------------------------------------
-    # 离线兜底估值（LLM 不可用 / 全部超时时）
-    # ---------------------------------------------------------------
-    def _fallback_valuation(
-        self,
-        ticker: str,
-        fundamentals: Dict[str, Any],
-        price: Optional[float],
-        stage_context: int,
-    ) -> DelphiResult:
-        """确定性估值兜底：基于 PE 分位与股息率给出保守区间，置信度上限 0.3。"""
-        price = price or _safe_float(fundamentals.get("price"))
-        if not price:
-            price = 1.0
-        pe = _safe_float(fundamentals.get("pe_ttm"))
-        div = _safe_float(fundamentals.get("dividend_yield"))
-
-        discount = 0.10
-        if 0 < pe < 15:
-            discount = 0.20
-        elif pe >= 40:
-            discount = 0.02
-        if div >= 0.04:
-            discount += 0.03
-
-        buy_low = round(price * (1 - discount), 2)
-        buy_high = round(price * (1 - discount / 2), 2)
-        sell_low = round(price * (1 + discount), 2)
-        sell_high = round(price * (1 + discount * 2), 2)
-        stop_loss = round(price * (1 - discount * 2), 2)
-
-        if 0 < pe < 15:
-            judgment = FinalJudgment.UNDERVALUED
-        elif pe >= 40:
-            judgment = FinalJudgment.OVERVALUED
-        else:
-            judgment = FinalJudgment.FAIRLY_VALUED
-
-        return DelphiResult(
-            ticker=ticker,
-            stage_id=stage_context,
-            rounds=0,
-            consensus_score=0.0,
-            judgment=judgment,
-            confidence=0.3,
-            buy_zone=Zone(low=buy_low, high=buy_high),
-            sell_zone=Zone(low=sell_low, high=sell_high),
-            stop_loss=stop_loss,
-            source="fallback",
-            warnings=["使用确定性兜底估值（LLM 不可用或全部超时），置信度受限"],
         )
 
 
     # ===============================================================
     # 攻防自适应：席位投票链路（问卷式德尔菲 + 两轮收敛）
     # ===============================================================
-    def _seat_routing(self, regime_state: str) -> Dict[str, Any]:
+    def _seat_routing(self, regime_state: str, macro: Optional[Any] = None) -> Dict[str, Any]:
         """从规约读该状态的**攻/防包权重**（2026-11-12 人工拍板）。
 
         规约结构（config/agent_spec.yaml::seat_routing）::
@@ -739,8 +379,8 @@ class DelphiEngine:
         seat_weight: Dict[str, float] = {}
         for pack in ("offensive", "defensive", "shared"):
             cfg = dict(state.get(pack) or {})
-            seats = list(cfg.get("seats") or VOTING_SEATS_BY_PACK.get(pack, []))
-            weight = _safe_float(cfg.get("weight"))
+            seats = list(cfg.get("seats") or [])
+            weight = _safe_float(cfg.get("weight")) or 0.0
             active = weight > 0 and bool(seats)
             packs[pack] = {"seats": seats, "weight": weight, "active": active}
             if not active:
@@ -755,6 +395,25 @@ class DelphiEngine:
                 for sid in seats:
                     seat_pack[sid] = pack
                     seat_weight[sid] = share
+
+        macro_adjustments: List[str] = []
+        eu_spread = getattr(macro, "eu_spread_bp", None) if macro is not None else None
+        eu_rule = spec_get(self.spec, "macro_calibration.indicators.eu_debt_spread", {}) or {}
+        eu_mult = (
+            _safe_float((eu_rule.get("action") or {}).get("defensive_expert_weight_multiplier"), 1.10)
+            or 1.10
+        )
+        if (
+            eu_spread is not None
+            and (_safe_float(eu_spread, 0.0) or 0.0) > 150
+            and packs.get("defensive", {}).get("active")
+        ):
+            for sid in list(seat_weight.keys()):
+                if seat_pack.get(sid) == "defensive":
+                    seat_weight[sid] = seat_weight[sid] * eu_mult
+            macro_adjustments.append(
+                f"法德利差 {float(eu_spread):.0f}bp > 150bp：防守席位权重 ×{eu_mult:.2f}"
+            )
 
         total = sum(seat_weight.values())
         if total <= 0:
@@ -777,6 +436,7 @@ class DelphiEngine:
             "seat_pack": seat_pack,
             "seat_weight": seat_weight,
             "pack_weights": pack_weights,
+            "macro_adjustments": macro_adjustments,
             "style": "offense_defense_packs",
         }
 
@@ -789,35 +449,42 @@ class DelphiEngine:
             for r in research
         ) or "- 无可用研究结论（可能全部超时）"
 
-    async def _chanlun_facts(self, ticker: str, price: Optional[float]) -> Dict[str, Any]:
+    async def _chanlun_facts(
+        self,
+        ticker: str,
+        price: Optional[float],
+        history: Any = None,
+    ) -> Dict[str, Any]:
         """确定性缠论结构：**所有席位共享的硬事实**。
 
         取不到行情时返回 ``available=False``，绝不猜方向（不确定就不否决）。
         """
         from . import chanlun as chanlun_mod
 
-        registry = getattr(self, "registry", None)
-        if registry is None:
-            return {
-                "available": False,
-                "structure_ok": None,
-                "structure_reasons": ["无行情通道，缠论结构不可判定"],
-            }
-        frame = None
-        try:
-            frame = registry.get_cached_history(ticker)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("缠论行情缓存读取失败 %s: %s", ticker, exc)
+        frame = history
         if frame is None or len(frame) == 0:
-            try:
-                frame = await asyncio.to_thread(registry.get_history, ticker)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("缠论行情获取失败 %s: %s", ticker, exc)
+            registry = getattr(self, "registry", None)
+            if registry is None:
                 return {
                     "available": False,
                     "structure_ok": None,
-                    "structure_reasons": [f"历史行情不可得：{exc}"],
+                    "structure_reasons": ["无行情通道，缠论结构不可判定"],
                 }
+            frame = None
+            try:
+                frame = registry.get_cached_history(ticker)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("缠论行情缓存读取失败 %s: %s", ticker, exc)
+            if frame is None or len(frame) == 0:
+                try:
+                    frame = await asyncio.to_thread(registry.get_history, ticker)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("缠论行情获取失败 %s: %s", ticker, exc)
+                    return {
+                        "available": False,
+                        "structure_ok": None,
+                        "structure_reasons": [f"历史行情不可得：{exc}"],
+                    }
         if frame is None or len(frame) == 0:
             return {
                 "available": False,
@@ -845,7 +512,7 @@ class DelphiEngine:
         round_no: int,
         seats: List[str],
         regime_state: str,
-        stage_context: int,
+        stage_context: Optional[int],
         facts: Dict[str, Any],
         digest: str,
         ticker: str,
@@ -863,6 +530,8 @@ class DelphiEngine:
         out: List[SeatOpinion] = []
         for seat_id, res in zip(seats, results):
             if isinstance(res, BaseException):
+                if isinstance(res, (AuthError, DataRateLimitError)):
+                    raise res
                 log.warning("席位 %s（第 %d 轮）失败: %s", seat_id, round_no, res)
                 continue
             if res is not None:
@@ -874,7 +543,7 @@ class DelphiEngine:
         seat_id: str,
         round_no: int,
         regime_state: str,
-        stage_context: int,
+        stage_context: Optional[int],
         facts: Dict[str, Any],
         digest: str,
         ticker: str,
@@ -883,8 +552,13 @@ class DelphiEngine:
     ) -> Optional[SeatOpinion]:
         """跑一个席位的独立意见（问卷式：四维打分 + 结论 + 区间 + 证伪）。"""
         spec = seat_loader.get(seat_id)
-        guidance = STAGE_GUIDANCE.get(stage_context, "")
-        priorities = ", ".join(STAGE_METRIC_PRIORITY.get(stage_context, []))
+        if stage_context is None:
+            stage_line = "[Stage Classifier Output] 未归类（stage_id=None，无产业阶段偏置，按通用基本面/估值/技术口径评估）"
+            priorities = "pe_ttm, pb, roe_3yr, debt_ratio, dividend_yield, fcf, rev_growth"
+        else:
+            guidance = STAGE_GUIDANCE.get(stage_context, "")
+            priorities = ", ".join(STAGE_METRIC_PRIORITY.get(stage_context, []))
+            stage_line = f"[Stage Classifier Output] stage_id={stage_context}。{guidance}"
         schema = json.dumps(SeatOpinion.model_json_schema(), ensure_ascii=False)
         system = (
             f"【你是席位 {spec.seat_id}（{spec.display_name}）】\n"
@@ -896,7 +570,7 @@ class DelphiEngine:
         )
         user = (
             f"标的：{ticker}\n当前价：{price}\n"
-            f"[Stage Classifier Output] stage_id={stage_context}。{guidance}\n"
+            f"{stage_line}\n"
             f"该阶段优先指标：{priorities}\n"
             f"当前市场状态 regime_state：{regime_state}（第 {round_no} 轮）\n"
             f"可用事实（可能为空，不要臆造）：\n"
@@ -930,7 +604,7 @@ class DelphiEngine:
                 self.settings.seat_timeout,
             )
             return None
-        except DataRateLimitError:
+        except (AuthError, DataRateLimitError):
             raise
         except Exception as exc:  # noqa: BLE001
             log.warning("席位 %s（第 %d 轮）调用失败: %s", seat_id, round_no, exc)
@@ -1008,40 +682,48 @@ class DelphiEngine:
             log.warning("席位 %s 违反状态契约: %s", spec.seat_id, exc)
             return None
 
-    async def run_seats(
+    async def run(
         self,
         ticker: str,
-        stage_context: int,
-        regime_state: str,
+        stage_context: Optional[int],
+        regime_state: str = "DEFENSIVE",
         fundamentals: Optional[Dict[str, Any]] = None,
         price: Optional[float] = None,
         market: str = "cn",
+        history: Any = None,
+        macro: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """攻防自适应主链路（问卷式德尔菲 + 攻/防双包）：
+        """统一主链路（15 研究 + 攻防席位问卷式德尔菲 + 区间合成 + 风险预算与对冲）：
 
-        1. 确定性缠论结构（共享硬事实，含否决依据）；
-        2. 15 个研究 agent 提供证据底座；
-        3. 按 regime 决定**攻/防包权重**（权重为 0 的包不发起 LLM 调用）；
-        4. 第 1 轮：各席**独立**投票；
+        1. 确定性缠论结构（直接复用上游日线，含否决依据）；
+        2. 15 个研究 agent 提供证据底座（全败 fail-fast）；
+        3. 按 regime（及法德利差预警）决定**攻/防包权重**（权重为 0 的包不发起 LLM 调用）；
+        4. 第 1 轮：各席**独立**投票（全败 fail-fast）；
         5. 统计（中位数/IQR/CV → 共识度）；弱共识则进第 2 轮（回注匿名统计）；
-        6. 合成：包内多数票 → 跨包加权 → 分歧保留与降仓 → 一票否决；
+        6. 合成：包内多数票 → 跨包加权 → 分歧保留与降仓 → 一票否决 + 买卖区间中位数 & 止损；
         7. 风险预算与对冲（确定性）。
         """
         from . import seat_vote
         from .chanlun import structure_verdict
 
         fundamentals = fundamentals or {}
-        price = price if price is not None else _safe_float(fundamentals.get("price"))
-        routing = self._seat_routing(regime_state)
+        price = price if price is not None else _safe_float(fundamentals.get("price"), None)
+        routing = self._seat_routing(regime_state, macro=macro)
         seats = list(routing.get("seats") or [])
-        warnings: List[str] = []
+        if not seats:
+            raise QuantPickerError(f"市场状态 {regime_state} 下没有可投票的席位")
+        warnings: List[str] = list(routing.get("macro_adjustments") or [])
 
         # 0) 确定性缠论结构（所有席位共享）
-        chan = await self._chanlun_facts(ticker, price)
+        chan = await self._chanlun_facts(ticker, price, history=history)
         chan_ok = structure_verdict(chan)
 
         # 1) 研究层（证据底座）
         research = await self._run_research(ticker, stage_context, fundamentals, price)
+        if not research:
+            raise QuantPickerError(
+                f"{ticker} 研究层 15 个节点全部失败（LLM 不可用或全部超时），中止重研"
+            )
         digest = self._research_digest(research)
 
         facts = {
@@ -1051,69 +733,99 @@ class DelphiEngine:
         }
         facts["chanlun_structure"] = chan
 
-        if not seats:
-            warnings.append("当前状态没有可投票的席位")
-        if not research:
-            warnings.append("研究层无有效结论（LLM 不可用或全部超时），证据底座为空")
-
         # 2) 第 1 轮
         opinions: List[SeatOpinion] = []
         rounds = []
         convergence = "not_converged"
-        if seats:
-            round1 = await self._run_seat_round(
-                1, seats, regime_state, stage_context, facts, digest, ticker, price
+        round1 = await self._run_seat_round(
+            1, seats, regime_state, stage_context, facts, digest, ticker, price
+        )
+        if not round1:
+            raise QuantPickerError(
+                f"{ticker} 第 1 轮无有效席位意见（LLM 不可用 / 限流 / 全部超时），结论不可判定"
             )
-            opinions.extend(round1)
-            stats1 = seat_vote.summarize_round(
-                1,
-                round1,
-                chanlun_structure_ok=chan_ok,
-                seat_pack=routing.get("seat_pack"),
-                seat_weight=routing.get("seat_weight"),
-                packs=routing.get("packs"),
-            )
-            rounds.append(stats1)
-            if not round1:
-                warnings.append(
-                    "第 1 轮无有效席位意见（LLM 不可用 / 限流 / 全部超时）："
-                    "结论不可判定，不得当作「观察」使用"
-                )
+        opinions.extend(round1)
+        final_opinions = list(round1)
+        stats1 = seat_vote.summarize_round(
+            1,
+            round1,
+            chanlun_structure_ok=chan_ok,
+            seat_pack=routing.get("seat_pack"),
+            seat_weight=routing.get("seat_weight"),
+            packs=routing.get("packs"),
+        )
+        rounds.append(stats1)
 
-            # 3) 弱共识 → 第 2 轮（回注匿名统计与典型意见）
-            max_rounds = int(spec_get(self.spec, "synthesis.rounds.max", 2) or 2)
-            if max_rounds >= 2 and seat_vote.needs_second_round(stats1):
-                feedback = seat_vote.build_feedback(stats1, round1)
-                round2 = await self._run_seat_round(
+        # 3) 弱共识 → 第 2 轮（回注匿名统计与典型意见）
+        max_rounds = int(spec_get(self.spec, "synthesis.rounds.max", 2) or 2)
+        if max_rounds >= 2 and seat_vote.needs_second_round(stats1):
+            feedback = seat_vote.build_feedback(stats1, round1)
+            round2 = await self._run_seat_round(
+                2,
+                seats,
+                regime_state,
+                stage_context,
+                facts,
+                digest,
+                ticker,
+                price,
+                feedback,
+            )
+            if round2:
+                opinions.extend(round2)
+                final_opinions = list(round2)
+                stats2 = seat_vote.summarize_round(
                     2,
-                    seats,
-                    regime_state,
-                    stage_context,
-                    facts,
-                    digest,
-                    ticker,
-                    price,
-                    feedback,
+                    round2,
+                    previous=stats1,
+                    chanlun_structure_ok=chan_ok,
+                    seat_pack=routing.get("seat_pack"),
+                    seat_weight=routing.get("seat_weight"),
+                    packs=routing.get("packs"),
                 )
-                if round2:
-                    opinions.extend(round2)
-                    stats2 = seat_vote.summarize_round(
-                        2,
-                        round2,
-                        previous=stats1,
-                        chanlun_structure_ok=chan_ok,
-                        seat_pack=routing.get("seat_pack"),
-                        seat_weight=routing.get("seat_weight"),
-                        packs=routing.get("packs"),
-                    )
-                    rounds.append(stats2)
-                    convergence = "second_round"
-                else:
-                    convergence = "not_converged"
+                rounds.append(stats2)
+                convergence = "second_round"
             else:
-                convergence = "converged"
+                convergence = "not_converged"
+                warnings.append("第 2 轮无有效新意见，沿用第 1 轮分布")
+        else:
+            convergence = "converged"
 
-        final = rounds[-1] if rounds else None
+        final = rounds[-1]
+        final_view = seat_vote.round_view(final)
+        direction = str(final_view.get("direction") or "watch")
+        consensus_score = float(final_view.get("consensus_score") or 0.0)
+        confidence = float(final_view.get("confidence") or 0.0)
+
+        # 买/卖区间取最终轮各有效席位中位数；止损取最紧风控线（看多席位优先，全无则 None）
+        buy_lows = [float(op.buy_zone.low) for op in final_opinions if op.buy_zone is not None]
+        buy_highs = [float(op.buy_zone.high) for op in final_opinions if op.buy_zone is not None]
+        sell_lows = [float(op.sell_zone.low) for op in final_opinions if op.sell_zone is not None]
+        sell_highs = [float(op.sell_zone.high) for op in final_opinions if op.sell_zone is not None]
+
+        buy_zone = None
+        if buy_lows and buy_highs:
+            b_low = round(_median(buy_lows), 4)
+            b_high = round(_median(buy_highs), 4)
+            buy_zone = {"low": min(b_low, b_high), "high": max(b_low, b_high)}
+
+        sell_zone = None
+        if sell_lows and sell_highs:
+            s_low = round(_median(sell_lows), 4)
+            s_high = round(_median(sell_highs), 4)
+            sell_zone = {"low": min(s_low, s_high), "high": max(s_low, s_high)}
+
+        long_stops = [
+            float(op.stop_loss)
+            for op in final_opinions
+            if op.direction == "long" and op.stop_loss is not None
+        ]
+        all_stops = [float(op.stop_loss) for op in final_opinions if op.stop_loss is not None]
+        stop_loss: Optional[float] = None
+        if long_stops:
+            stop_loss = round(max(long_stops), 4)
+        elif all_stops:
+            stop_loss = round(max(all_stops), 4)
 
         # 4) 风险预算与对冲（确定性）
         budget_raw = spec_get(self.spec, f"regime.{regime_state}", None)
@@ -1122,31 +834,46 @@ class DelphiEngine:
         budget = RiskBudget(**budget_raw)
         hedge = hedge_select(regime_state, budget, self.spec)
 
-        # 5) 辅助席（权重未确认 → 不参与加权）
-        aux_weight = spec_get(self.spec, "synthesis.auxiliary_weight")
-        auxiliary: List[VoteOutput] = []
-        if aux_weight is None:
-            warnings.append(
-                "辅助 6 席未参与加权：synthesis.auxiliary_weight 尚未人工确认（方案 §12）"
-            )
-        else:
-            auxiliary = await self._run_auxiliary(
-                ticker, stage_context, fundamentals, price, digest
-            )
-
         latest: Dict[str, Any] = {}
         for op in opinions:
             latest[op.seat_id] = op.model_dump(mode="json")
 
+        votes = [
+            {
+                "voter_id": op.seat_id,
+                "pack": op.pack,
+                "judgment": op.direction,
+                "direction": op.direction,
+                "confidence": op.confidence,
+                "buy_low": op.buy_zone.low if op.buy_zone else None,
+                "buy_high": op.buy_zone.high if op.buy_zone else None,
+                "sell_low": op.sell_zone.low if op.sell_zone else None,
+                "sell_high": op.sell_zone.high if op.sell_zone else None,
+                "stop_loss": op.stop_loss,
+                "rationale": op.score_reason,
+                "invalidation": op.invalidation,
+            }
+            for op in final_opinions
+        ]
+
         return {
             "ticker": ticker,
             "regime_state": regime_state,
+            "stage_id": stage_context,
+            "direction": direction,
+            "confidence": round(confidence, 4),
+            "consensus_score": round(consensus_score, 4),
+            "rounds_count": len(rounds),
+            "buy_zone": buy_zone,
+            "sell_zone": sell_zone,
+            "stop_loss": stop_loss,
             "research": [r.model_dump(mode="json") for r in research],
             "seat_outputs": latest,
             "opinions": [op.model_dump(mode="json") for op in opinions],
+            "votes": votes,
             "synthesis": {
                 "rounds": [seat_vote.round_view(r) for r in rounds],
-                "final": seat_vote.round_view(final) if final else None,
+                "final": final_view,
                 "convergence": convergence,
                 "mechanism": "问卷式德尔菲：独立投票 → 维度统计 → 共识度分级 → 弱则第 2 轮",
             },
@@ -1154,40 +881,13 @@ class DelphiEngine:
             "risk_budget": budget.model_dump(mode="json"),
             "hedge_plan": hedge.model_dump(mode="json"),
             "routing": routing,
-            "auxiliary_votes": [v.model_dump(mode="json") for v in auxiliary],
             "warnings": warnings,
         }
 
-    # ===============================================================
-    # 辅助席（权重未确认时不参与加权）
-    # ===============================================================
-    async def _run_auxiliary(
-        self,
-        ticker: str,
-        stage_context: int,
-        fundamentals: Dict[str, Any],
-        price: Optional[float],
-        research_digest: str,
-    ) -> List[VoteOutput]:
-        """辅助 6 席（沿用旧投票 agent 口径，不带人格）。"""
-        tasks = [
-            self._vote_one(role, ticker, stage_context, fundamentals, price, research_digest)
-            for role in AUXILIARY_ROLES
-        ]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        votes: List[VoteOutput] = []
-        for role, res in zip(AUXILIARY_ROLES, results):
-            if isinstance(res, BaseException):
-                log.warning("辅助席 %s 失败: %s", role["id"], res)
-                continue
-            if res is not None:
-                votes.append(res)
-        return votes
+    # 兼容外部/测试调用名
+    run_seats = run
 
 
-# ==========================================
-# 问卷式德尔菲合成入口（方案 §12 之后的正式机制）
-# ==========================================
 def synthesize_rounds(
     round_no: int,
     opinions: List[SeatOpinion],
@@ -1207,19 +907,19 @@ def synthesize_rounds(
 
 def run_delphi_analyze(
     ticker: str,
-    stage_context: int,
-    regime_state: str,
+    stage_context: Optional[int],
+    regime_state: str = "DEFENSIVE",
     fundamentals: Optional[Dict[str, Any]] = None,
     price: Optional[float] = None,
     market: str = "cn",
 ) -> Dict[str, Any]:
-    """对外入口：15 研究 + 6 席位（按 routing）+ 合成 + 风险预算 + 对冲。
+    """对外入口：15 研究 + 按 routing 的席位 + 合成 + 风险预算 + 对冲。
 
     对应 MCP 工具 ``run_delphi_analyze(stock_code, stage_context, regime_state)``。
     """
     engine = DelphiEngine()
     return asyncio.run(
-        engine.run_seats(
+        engine.run(
             ticker=ticker,
             stage_context=stage_context,
             regime_state=regime_state,
@@ -1233,11 +933,6 @@ def run_delphi_analyze(
 __all__ = [
     "DelphiEngine",
     "RESEARCH_ROLES",
-    "VOTING_ROLES",
-    "VOTING_SEATS_BY_PACK",
-    "AUXILIARY_VOTERS",
-    "AUXILIARY_ROLES",
-    "CHAIR",
     "FACTS_WHITELIST",
     "STAGE_GUIDANCE",
     "STAGE_METRIC_PRIORITY",

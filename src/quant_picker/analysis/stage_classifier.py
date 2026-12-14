@@ -310,9 +310,9 @@ def classify_stage(
     elif _all_hit(3):
         result = {"stage_id": int(StageId.CONVERGENCE), "confidence": 0.7}
     else:
-        # 未命中任何规则：保守归入收敛期并降低置信度，绝不臆断
-        log.info("阶段规则未完全命中，兜底为 Stage3 并降低置信度")
-        result = {"stage_id": int(StageId.CONVERGENCE), "confidence": 0.2}
+        # 未命中任何规则：显式标记「未归类」，不硬猜或兜底为 Stage 3
+        log.info("阶段规则未完全命中，标记为未归类（stage_id=None, confidence=0.0）")
+        result = {"stage_id": None, "confidence": 0.0}
 
     result["matched_rules"] = {str(k): v for k, v in matched.items() if v}
     result["evidence"] = [item for v in matched.values() for item in v]

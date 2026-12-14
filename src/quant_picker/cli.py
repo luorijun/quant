@@ -42,9 +42,11 @@ async def _screen(args: argparse.Namespace) -> Dict[str, Any]:
 
     pipeline = QuantPickerPipeline()
 
+    regime_state: Optional[str] = args.regime
     if args.synthetic:
         from .synthetic import OfflineRouter, build_synthetic_histories, build_synthetic_universe
 
+        regime_state = regime_state or "DEFENSIVE"
         pipeline.universe = build_synthetic_universe(pipeline.spec)
         all_codes = pipeline.universe["code"].tolist()
         pipeline.histories_override = build_synthetic_histories(all_codes)
@@ -67,9 +69,13 @@ async def _screen(args: argparse.Namespace) -> Dict[str, Any]:
         }
         pipeline.router = OfflineRouter(pipeline.settings, pipeline.spec)
         pipeline.delphi.router = pipeline.router
-        print("[离线模式] 使用合成数据，不发起任何网络/LLM 请求")
+        print(f"[离线模式] 使用合成数据 (regime={regime_state})，不发起任何网络/LLM 请求")
 
-    screen = pipeline.screen(market=args.market, enrich_limit=args.enrich_limit)
+    screen = pipeline.screen(
+        market=args.market,
+        enrich_limit=args.enrich_limit,
+        regime_state=regime_state,
+    )
     print("\n===== 漏斗结果 =====")
     for note in screen.get("notes", []):
         print(f"  · {note}")
@@ -85,7 +91,9 @@ async def _screen(args: argparse.Namespace) -> Dict[str, Any]:
     async def _one(code: str) -> Dict[str, Any]:
         async with semaphore:
             stage = pipeline.classify(code)
-            report = await pipeline.deep_dive(code, stage["stage_id"])
+            report = await pipeline.deep_dive(
+                code, stage.get("stage_id"), regime_state=screen.get("regime_state")
+            )
             report["stage_detail"] = stage
             return report
 
@@ -94,17 +102,20 @@ async def _screen(args: argparse.Namespace) -> Dict[str, Any]:
         report = await _one(code)
         reports.append(report)
         stage = report["stage_detail"]
-        zone = report["buy_zone"]
+        zone = report.get("buy_zone")
+        sell_zone = report.get("sell_zone")
+        stage_txt = f"Stage{stage['stage_id']}" if stage.get("stage_id") is not None else "未归类"
+        buy_txt = f"[{zone['low']}, {zone['high']}]" if zone else "无"
+        sell_txt = f"[{sell_zone['low']}, {sell_zone['high']}]" if sell_zone else "无"
         delphi = report.get("delphi", {})
         print(
-            f"\n  [{code}] 阶段 = Stage{stage['stage_id']} (confidence={stage['confidence']})"
+            f"\n  [{code}] 阶段 = {stage_txt} (confidence={stage['confidence']})"
             f" | 德尔菲 {delphi.get('rounds', 0)} 轮 共识 {delphi.get('consensus_score', 0):.2f}"
-            f" ({delphi.get('research_count', 0)}研究/{delphi.get('vote_count', 0)}投票)"
+            f" ({delphi.get('research_count', 0)}研究/{delphi.get('vote_count', 0)}席位)"
         )
         print(
             f"      结论={report['final_judgment']} 置信度={report['final_confidence']} "
-            f"买入区=[{zone['low']}, {zone['high']}] 卖出区=[{report['sell_zone']['low']}, "
-            f"{report['sell_zone']['high']}] 止损={report['stop_loss']}"
+            f"买入区={buy_txt} 卖出区={sell_txt} 止损={report.get('stop_loss') or '无'}"
         )
         for warn in report.get("macro_warnings", [])[:4]:
             print(f"      ⚠ {warn}")
@@ -153,6 +164,12 @@ def cmd_screen(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--top", type=int, default=10, help="最终保留数量")
     parser.add_argument("--enrich-limit", type=int, default=500, help="基本面补全额度（越大候选池越宽）")
     parser.add_argument("--synthetic", action="store_true", help="使用合成数据离线跑通全流程")
+    parser.add_argument(
+        "--regime",
+        default=None,
+        choices=["OFFENSIVE", "CAUTIOUS_OFFENSIVE", "CAUTIOUS_DEFENSIVE", "DEFENSIVE"],
+        help="显式指定攻防状态（不传则自动探测，--synthetic 默认 DEFENSIVE）",
+    )
     parser.add_argument("--skip-deep-dive", action="store_true", help="只跑漏斗")
     parser.add_argument("--deep-workers", type=int, default=3, help="深度尽调并发数")
     parser.add_argument("--out", default="", help="报告输出 JSON 路径")

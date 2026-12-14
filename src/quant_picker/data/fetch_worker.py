@@ -26,10 +26,8 @@ log = logging.getLogger(__name__)
 def fetch_many(codes: List[str], timeout: Optional[int] = None) -> Dict[str, object]:
     """抓取多只股票的历史日线，返回 {code: DataFrame}。
 
-    第一轮失败的代码会再来一轮：
-    实测 Baostock 偶发 socket 超时（自身要卡满 30 秒才报错），
-    同一个代码重试一次基本都能从 akshare 通道拿到数据，
-    不重试就会在 Stage3 变成「历史行情缺失」。
+    ``ProviderRegistry.get_history`` 内部已按优先级遍历全部历史数据源，
+    此处不重复跑整批第二轮重试，避免超时翻倍。
     """
     from .providers import ProviderRegistry
 
@@ -45,16 +43,7 @@ def fetch_many(codes: List[str], timeout: Optional[int] = None) -> Dict[str, obj
             failed.append(code)
 
     if failed:
-        log.warning("第一轮未取到历史行情 %d 只，重试一轮: %s", len(failed), ",".join(failed))
-        retry_failed = []
-        for code in failed:
-            df = _fetch_one(registry, code, timeout)
-            if df is not None:
-                out[code] = df
-            else:
-                retry_failed.append(code)
-        if retry_failed:
-            log.warning("重试后仍缺历史行情: %s", ",".join(retry_failed))
+        log.warning("以下标的未能取到历史行情 (%d 只): %s", len(failed), ",".join(failed))
     return out
 
 

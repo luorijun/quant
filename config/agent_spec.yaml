@@ -55,7 +55,7 @@ infrastructure_config:
     env_override: "QUANT_THINKING_MODE"
 
   data_pipeline_priority:
-    realtime_price_cn: ["Hengsheng", "AlphaFeed", "TickFlow", "akshare"]
+    realtime_price_cn: ["Hengsheng", "akshare"]
     # 历史行情：按「便宜且稳」排，不是按「谁最准」排。
     # 实测（单只 601088）：akshare 0.2 秒 / 276 根；同花顺连接器 0.8 秒 / 335 根
     #   （但要起 CLI 子进程拿鉴权租约，从分离进程启动的服务里会静默失败或长时间挂住）；
@@ -68,7 +68,6 @@ infrastructure_config:
     proxy_fields: &proxy_fields
       main_outflow_5d_ratio: "成交额方向代理（非主力资金流实测）"
       gpr_percentile: "公开月频 GPR 指数（Caldara-Iacoviello）"
-      pizzint_level: "GPR 跳升代理（非内部 DOUGHCON 口径）"
       dividend_yield: "近 12 个月已实施分红推算"
       fcf: "每股企业自由现金流量 × 总股本"
       # --- 产业阶段判定输入（A 股无直接公开口径，用显式代理，见 stage_rule_disambiguation）---
@@ -77,7 +76,7 @@ infrastructure_config:
       headcount_growth: "「支付给职工的现金」同比（员工人数未披露时的兜底代理）"
       outcome_based_rev: "净利润>0 且 经营现金流>0 且 现金兑现度≥1（结局式收入代理）"
     financials_cn: ["Tushare Pro", "akshare"]
-    global_macro: ["fred", "tradingview"]
+    global_macro: ["fred"]
     # 本机实测：东方财富系接口不可达、FRED 读超时，以下为已验证可用的替代通道
     listing_info_cn: ["akshare:sz_name_code", "akshare:sh_name_code", "baostock:basic", "akshare:cninfo_profile"]
     goodwill_cn: ["akshare:sina_balance_sheet"]
@@ -91,18 +90,14 @@ infrastructure_config:
     main_flow: ["eastmoney:moneyflow", "proxy:amount_direction"]
     # gpr: Caldara-Iacoviello 官方月度导出（落盘缓存 24 小时）
     gpr: ["caldara_iacoviello"]
-    # eu_spread: ECB「Long-term interest rate for convergence purposes」（各国 10Y 国债收益率，月频）
+    # eu_spread: ECB「Long-term interest rate for convergence purposes」（法德 10Y 国债收益率，月频）
     eu_spread: ["ecb:irs_convergence_10y"]
-    # pizzint: DOUGHCON 无公开源，用 GPR 跳升做代理
-    pizzint: ["proxy:gpr_jump"]
 
-  # AlphaFeed / TickFlow / tradingview 属专有或需自建适配器的通道：
-  # 保留为优先槽位，未注册适配器时自动跳过并回落到下一个 provider。
   # Hengsheng = MCode 的 hengsheng_market Connector（沪深 A 股实时行情 + 日线/周线/分钟线），
   # 实测可用且免额外密钥，作为实时行情首选通道；历史行情里因为要起 CLI 子进程
   # （单次 17~37 秒、依赖鉴权租约），排在 akshare 与 Baostock 之后做兜底。
   provider_registry:
-    adapters_optional: ["AlphaFeed", "TickFlow", "tradingview"]
+    adapters_optional: []
     built_in: ["Hengsheng", "akshare", "baostock", "tushare", "fred", "sina", "ecb", "caldara_iacoviello"]
 
   concurrency_control:
@@ -367,9 +362,9 @@ core_pipeline:
       note: "拿不到证据的子条件照旧不成立；代理口径只替换取值方式，不放松阈值。"
 
   step_2_research_and_voting:
-    agents: "15 Research + 6 Seats (offensive/defensive packs chosen by regime routing) + 6 Auxiliary + Chair"
-    prompt_injection: "Inject [Stage Classifier Output] into voting agents' context. Agents MUST prioritize stage-specific metrics."
-    consensus_logic: "Delphi >= 0.75, max 5 rounds. Median of buy/sell zones."
+    agents: "15 Research + 6 Seats (offensive/defensive packs chosen by regime routing) + 1 Shared Seat (chanlun)"
+    prompt_injection: "Inject [Stage Classifier Output] into voting agents' context (skip when unclassified). Agents MUST prioritize stage-specific metrics."
+    consensus_logic: "Questionnaire Delphi: 1-5 dimension scores, max 2 rounds (weak CV>=0.25 triggers round 2). Median of buy/sell zones, tightest stop_loss."
     seats:
       source: "config/seats/*.md（席位人格与状态约束的唯一真相源）"
       loader: "src/quant_picker/analysis/seats/loader.py"
@@ -377,17 +372,11 @@ core_pipeline:
       synthesis: "synthesis（包内多数票 + 跨包加权 + 分歧降仓 + 一票否决）"
       note: "座位人格不换、只收紧契约：direction 允许范围与 confidence 上限写在每个 md 的 frontmatter.regime_constraints。"
 
-  # 外部已有 15+10 德尔菲引擎时的接入点（module:function 形式）
-  external_delphi:
-    enabled: false
-    entrypoint: ""            # 例: "my_delphi.cli:run_delphi"
-    timeout: 300
-
 # ==========================================
 # MODULE 4: MACRO CALIBRATION ENGINE
 # ==========================================
 macro_calibration:
-  execution_timing: "POST-VOTING"
+  execution_timing: "PRE-SYNTHESIS (eu_debt_spread) + POST-VOTING (us_treasury, geopolitical_gpr)"
   conflict_resolution:
     max_drawdown_limit: "0.85" # 总乘数不得低于此值
     bound_check: "IF buy_high < buy_low THEN recalculate_median()"
@@ -400,23 +389,13 @@ macro_calibration:
 
     eu_debt_spread:
       condition: "France_Germany_spread > 150bp"
-      action: { defensive_expert_weight_multiplier: 1.10 } # 提升巴菲特/芒格权重
+      action: { defensive_expert_weight_multiplier: 1.10 } # 仅前置提升激活态防守包权重，不后置改置信度
       log: "欧元区尾部风险预警"
 
     geopolitical_gpr:
       condition: "GPR > 60_percentile"
       action: { stop_loss_multiplier: 0.90, buy_high_multiplier: 0.95 }
       log: "地缘风险风控收紧"
-
-    pizzint_sentinel:
-      condition: "DOUGHCON_level jumps up"
-      action: { geopolitical_agent_confidence_multiplier: 0.80 } # 仅降置信度，不调价格
-      log: "极端事件早期预警"
-
-    huaqiangbei_spot:
-      condition: "spot_price_divergence == true AND industry IN ['electronics']"
-      action: { industry_cycle_confidence_multiplier: 0.85 }
-      log: "现货与合约价背离，景气度存疑"
 
 # ==========================================
 # MODULE 5: DATA SCHEMAS (Pydantic Blueprint)
@@ -427,17 +406,17 @@ schemas:
     score: float
     confidence: float
     evidence_list: list[str]
-    stage_context: int # 1, 2, or 3
+    stage_context: int | null # 1, 2, 3, or null (unclassified)
 
   FinalReportSchema:
     ticker: str
-    final_judgment: Enum["undervalued", "fairly_valued", "overvalued"]
+    final_judgment: Enum["long", "watch", "avoid"]
     final_confidence: float
-    buy_zone: dict # {"low": float, "high": float}
-    sell_zone: dict
-    stop_loss: float
-    macro_warnings: list[str] # e.g., ["Buy zone reduced due to 5% US10Y"]
-    stage_id: int
+    buy_zone: dict | null # {"low": float, "high": float}
+    sell_zone: dict | null
+    stop_loss: float | null
+    macro_warnings: list[str] # e.g., ["US10Y折现率压制"]
+    stage_id: int | null
     portfolio_action: Enum["NEW", "HOLD", "SELL"] # 供选股工具使用
 
   PortfolioAllocation:
@@ -537,16 +516,12 @@ synthesis:
   macro_calibration:
     allowed_fields: [bounds, confidence]
     forbidden_fields: [direction]
-  # --- 方案 §12 未决参数：已于 2026-11-12 人工确认并登记在此 ---
+  # --- 方案 §12 未决参数：已于 2026-11-12 人工确认并裁剪 ---
   # seat_weights: null → 包内各席均权（人工确认：各席均权；进攻包三席分别管
   #   供应链瓶颈 / AI 物理瓶颈 / 趋势择时，防守包三席分别管质量价值 / 逆向多模型 /
   #   深度价值，职责不重叠）。
-  # auxiliary_weight: null → 辅助 6 席**不参与加权**（人工确认：暂不启用；
-  #   等有回测基线再定）。为 null 时辅助席不进入合成打分，
-  #   并在报告 warnings 里登记「未决参数」。
+  # 辅助 6 席已在流程裁剪中移除（原 auxiliary_weight: null 长期未启用且无回测基线）。
   seat_weights: null
-  auxiliary_weight: null
-  auxiliary_voters: [growth, skeptic, risk, momentum_quant, industry, liquidity_macro]
 
 regime:
   OFFENSIVE:          {equity_risk: 0.65, bond_cash_risk: 0.25, hedge_budget: 0.10}
@@ -605,4 +580,3 @@ data_provenance:
     main_outflow_5d_ratio: "eastmoney:moneyflow（主力净流入净占比）-> proxy:amount_direction"
     gpr_percentile: "caldara_iacoviello（月频 GPR 指数的历史分位）"
     eu_spread_bp: "ecb:irs_convergence_10y（法国10Y - 德国10Y，bp）"
-    pizzint_level: "proxy:gpr_jump（GPR 本月水平，无公开 DOUGHCON 源）"

@@ -1,4 +1,4 @@
-"""公开宏观源：GPR 地缘政治风险指数 / 欧元区长端利差 / DOUGHCON 哨兵代理。
+"""公开宏观源：GPR 地缘政治风险指数 / 欧元区长端利差。
 
 1) GPR（Caldara & Iacoviello 官方月度导出）
    源：``https://matteoiacoviello.com/gpr_files/data_gpr_export.xls``
@@ -9,16 +9,9 @@
 2) 欧元区长端利差
    源：ECB Data API 的 IRS 数据集「Long-term interest rate for convergence purposes」
        series key = ``IRS.M.<国家>.L.L40.CI.0000.EUR.N.Z``
-       DE / FR / IT 分别是德国 / 法国 / 意大利的 10Y 国债收益率（%，月频）
-   输出 ``eu_spread_bp`` = (FR - DE) × 100（bp），即 OAT-Bund 利差
-   FR 取不到时回落到 IT - DE（BTP-Bund 代理），notes 明确标注代理口径
+       DE / FR 分别是德国 / 法国的 10Y 国债收益率（%，月频）
+   输出 ``eu_spread_bp`` = (FR - DE) × 100（bp），即 OAT-Bund 利差（缺法国直接返回 None）
    缓存：cache 目录 ``macro_ecb.pkl``（默认 24 小时）
-
-3) DOUGHCON 哨兵（极端事件早期预警）
-   无公开源，用 GPR 跳升做**可解释代理**：
-       ``pizzint_level``  = GPR 本月水平
-       ``pizzint_jumped`` = (GPR 本月 - 前 3 月均值) / 前 3 月均值 > 0.15
-   代理口径必须在 notes 里标明。
 
 取不到一律返回 None，由上层记 missing 并跳过相关规则，绝不编造数值。
 """
@@ -50,9 +43,6 @@ _ECB_BASE = "https://data-api.ecb.europa.eu/service/data"
 _ECB_TIMEOUT = 30
 # ECB 长端利率（convergence purposes）series key 模板：国别 + 10Y 欧元
 _ECB_LONG_RATE_KEY = "IRS/M.{country}.L.L40.CI.0000.EUR.N.Z"
-# DOUGHCON 代理：GPR 相对前 3 月均值的跳升阈值
-_PIZZINT_JUMP_THRESHOLD = 0.15
-_PIZZINT_LOOKBACK = 3
 
 
 # ==========================================
@@ -135,7 +125,7 @@ def fetch_gpr_series(use_cache: bool = True) -> Optional[Any]:
 
 
 def get_gpr_snapshot(use_cache: bool = True) -> Optional[Dict[str, Any]]:
-    """GPR 快照：水平值 / 历史分位 / 跳升代理。取不到返回 None。"""
+    """GPR 快照：水平值 / 历史分位。取不到返回 None。"""
     df = fetch_gpr_series(use_cache=use_cache)
     if df is None or df.empty:
         return None
@@ -149,21 +139,11 @@ def get_gpr_snapshot(use_cache: bool = True) -> Optional[Dict[str, Any]]:
     if "month" in df.columns:
         month = str(df["month"].iloc[-1].date())
 
-    jumped: Optional[bool] = None
-    jump_ratio: Optional[float] = None
-    if len(series) > _PIZZINT_LOOKBACK:
-        base = float(series.iloc[-(1 + _PIZZINT_LOOKBACK) : -1].mean())
-        if base > 0:
-            jump_ratio = (level - base) / base
-            jumped = bool(jump_ratio > _PIZZINT_JUMP_THRESHOLD)
-
     return {
         "index": level,
         "percentile": percentile,
         "month": month,
         "samples": int(len(series)),
-        "jumped": jumped,
-        "jump_ratio": jump_ratio,
         "source": "caldara_iacoviello",
         "approximate": False,
     }
@@ -225,45 +205,36 @@ def fetch_ecb_long_rate(country: str, timeout: int = _ECB_TIMEOUT) -> Optional[f
 def get_eu_spread_detail(use_cache: bool = True) -> Optional[Dict[str, Any]]:
     """欧元区长端利差明细。取不到返回 None。
 
-    主口径：法国 10Y - 德国 10Y（OAT-Bund）
-    回退口径：意大利 10Y - 德国 10Y（BTP-Bund 代理，notes 标注）
+    只使用实测法德利差：法国 10Y - 德国 10Y（OAT-Bund），任一缺失直接返回 None。
     """
     cache_name = "macro_ecb.pkl"
     if use_cache:
         cached = _load_disk_cache(cache_name, _cache_hours())
         if cached is not None and cached.get("eu_spread") is not None:
-            return cached["eu_spread"]
+            eu_cached = cached["eu_spread"]
+            if eu_cached.get("reference_country", "FR") == "FR":
+                return eu_cached
 
-    notes: List[str] = []
     de = fetch_ecb_long_rate("DE")
     if de is None:
         log.warning("欧元区利差不可得：德国 10Y 缺失")
         return None
 
     fr = fetch_ecb_long_rate("FR")
-    source_country = "FR"
-    label = "OAT-Bund（法国10Y - 德国10Y）"
     if fr is None:
-        it = fetch_ecb_long_rate("IT")
-        if it is None:
-            log.warning("欧元区利差不可得：法国与意大利 10Y 均缺失")
-            return None
-        spread = (it - de) * 100.0
-        source_country = "IT"
-        label = "BTP-Bund（意大利10Y - 德国10Y）"
-        notes.append("法国 10Y 取不到，改用意大利 10Y 作为欧元区尾部风险代理（BTP-Bund）")
-    else:
-        spread = (fr - de) * 100.0
+        log.warning("欧元区利差不可得：法国 10Y 缺失")
+        return None
 
+    spread = (fr - de) * 100.0
     detail: Dict[str, Any] = {
         "spread_bp": spread,
         "de_10y": de,
         "fr_10y": fr,
-        "reference_country": source_country,
-        "label": label,
+        "reference_country": "FR",
+        "label": "OAT-Bund（法国10Y - 德国10Y）",
         "source": "ecb:irs_convergence_10y",
-        "approximate": source_country != "FR",
-        "notes": notes,
+        "approximate": False,
+        "notes": [],
     }
     if use_cache:
         _save_disk_cache(cache_name, {"eu_spread": detail})
@@ -279,43 +250,6 @@ def get_eu_spread_bp(use_cache: bool = True) -> Optional[float]:
     return float(value) if value is not None else None
 
 
-# ==========================================
-# DOUGHCON 哨兵（代理口径）
-# ==========================================
-def get_pizzint(use_cache: bool = True) -> Optional[Dict[str, Any]]:
-    """DOUGHCON 哨兵代理（GPR 跳升）。取不到返回 None。
-
-    ``level``  = GPR 本月水平
-    ``jumped`` = (GPR 本月 - 前 3 月均值) / 前 3 月均值 > 0.15
-    """
-    snapshot = get_gpr_snapshot(use_cache=use_cache)
-    if snapshot is None:
-        return None
-
-    level = snapshot.get("index")
-    if level is None:
-        return None
-    jumped = snapshot.get("jumped")
-    jump_ratio = snapshot.get("jump_ratio")
-
-    notes: List[str] = [
-        "DOUGHCON 无公开数据源，此处为代理口径：level=GPR 本月水平，"
-        f"jumped=(GPR 本月 - 前 {_PIZZINT_LOOKBACK} 月均值)/前 {_PIZZINT_LOOKBACK} 月均值 "
-        f"> {_PIZZINT_JUMP_THRESHOLD}"
-    ]
-    if jump_ratio is not None:
-        notes.append(f"本月相对前 {_PIZZINT_LOOKBACK} 月均值的变动 {jump_ratio * 100:.1f}%")
-
-    return {
-        "level": level,
-        "jumped": jumped,
-        "jump_ratio": jump_ratio,
-        "source": "proxy:gpr_jump",
-        "approximate": True,
-        "notes": notes,
-    }
-
-
 __all__ = [
     "fetch_gpr_series",
     "get_gpr_snapshot",
@@ -324,5 +258,4 @@ __all__ = [
     "fetch_ecb_long_rate",
     "get_eu_spread_detail",
     "get_eu_spread_bp",
-    "get_pizzint",
 ]

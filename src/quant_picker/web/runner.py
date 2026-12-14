@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..app.runtime import normalize_symbol
 from ..config import Settings, cache_dir, load_spec
+from ..errors import AuthError, DataRateLimitError, QuantPickerError
 from ..pipeline import QuantPickerPipeline
 
 log = logging.getLogger(__name__)
@@ -302,7 +303,7 @@ def current_regime(force: bool = False) -> Dict[str, Any]:
         {available, date, state, raw_state, votes, veto_triggered, hysteresis_pending,
          routing, risk_budget, hedge_plan, missing, error}
 
-    失败时 ``available=False`` 且 ``state="DEFENSIVE"``（不猜进攻）。
+    探测失败时 ``available=False`` 且 ``state=None``（暴露故障，不静默伪造全守状态）。
     """
     now = time.time()
     with _STORE_LOCK:
@@ -317,7 +318,7 @@ def current_regime(force: bool = False) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "available": False,
         "date": None,
-        "state": "DEFENSIVE",
+        "state": None,
         "raw_state": None,
         "votes": [],
         "signals": {},
@@ -367,7 +368,7 @@ def current_regime(force: bool = False) -> Dict[str, Any]:
             }
         )
     except Exception as exc:  # noqa: BLE001
-        log.warning("regime 探测失败，回退 DEFENSIVE: %s", exc)
+        log.warning("regime 探测失败: %s", exc)
         payload["error"] = _sanitize(exc, None)[:200]
 
     payload = jsonable(payload)
@@ -419,22 +420,18 @@ def resolve_result_payload(
 ) -> Tuple[Dict[str, Any], bool]:
     """决定这次运行要不要落盘。
 
-    空结果（典型是「股票池不可得（数据源失败）」这种瞬时故障）**不覆盖**上一次
-    的有效结果：看板继续显示上一次的真实结果，notes 里说明本次没跑出来。
-    返回 ``(最终 payload, 是否写盘)``。
+    空结果不覆盖磁盘上的 ``last_run.json``，但本次任务的返回值仍如实反映空结果
+    （不把上一次的结果伪装成本次任务产出）。返回 ``(本次 payload, 是否写盘)``。
     """
     payload = jsonable(payload)
     codes = list((payload.get("screen") or {}).get("codes") or [])
     if not codes and previous and previous.get("reports"):
-        message = "本次运行没有产出结果（数据源不可得），看板继续显示上一次的有效结果"
-        kept = jsonable(previous)
-        kept["stale"] = True
-        summary = kept.get("summary") or {}
+        summary = dict(payload.get("summary") or {})
         summary_notes = list(summary.get("notes") or [])
-        summary_notes.append(message)
+        summary_notes.append("本次运行没有产出结果，未覆盖上一次已落盘结果")
         summary["notes"] = summary_notes
-        kept["summary"] = summary
-        return kept, False
+        payload["summary"] = summary
+        return payload, False
     return payload, True
 
 
@@ -475,7 +472,7 @@ def find_stock(code: str) -> Optional[Dict[str, Any]]:
 
 
 def _stock_detail(report: Dict[str, Any]) -> Dict[str, Any]:
-    """按契约裁剪单股详情字段。"""
+    """按契约裁剪单股详情字段（包含统一席位投票与缠论结构明细）。"""
     stage_detail = report.get("stage_detail") or {}
     delphi = report.get("delphi") or {}
     calibration = report.get("calibration") or {}
@@ -483,6 +480,12 @@ def _stock_detail(report: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "ticker": report.get("ticker"),
         "name": report.get("name"),
+        "direction": report.get("direction") or report.get("final_judgment"),
+        "final_judgment": report.get("final_judgment"),
+        "final_confidence": report.get("final_confidence"),
+        "buy_zone": report.get("buy_zone"),
+        "sell_zone": report.get("sell_zone"),
+        "stop_loss": report.get("stop_loss"),
         "stage": {
             "stage_id": stage_detail.get("stage_id", report.get("stage_id")),
             "confidence": stage_detail.get("confidence"),
@@ -493,10 +496,18 @@ def _stock_detail(report: Dict[str, Any]) -> Dict[str, Any]:
         },
         "research": list(report.get("research") or []),
         "votes": list(report.get("votes") or []),
+        "seat_outputs": dict(report.get("seat_outputs") or {}),
+        "opinions": list(report.get("opinions") or []),
+        "synthesis": dict(report.get("synthesis") or {}),
+        "chanlun_structure": dict(report.get("chanlun_structure") or {}),
+        "risk_budget": dict(report.get("risk_budget") or {}),
+        "hedge_plan": dict(report.get("hedge_plan") or {}),
+        "routing": dict(report.get("routing") or {}),
+        "data_quality": report.get("data_quality"),
         "delphi": {
             "rounds": delphi.get("rounds", 0),
             "consensus_score": delphi.get("consensus_score"),
-            "source": delphi.get("source", "local"),
+            "source": delphi.get("source", "seats"),
             "research_count": delphi.get("research_count", 0),
             "vote_count": delphi.get("vote_count", 0),
         },
@@ -604,16 +615,22 @@ def _execute_seats(task_id: str, code: str, stage_context: int) -> None:
         settings = Settings.from_env()
         pipeline = QuantPickerPipeline(settings=settings)
         regime = current_regime()
+        if not regime.get("available") or not regime.get("state"):
+            raise QuantPickerError(
+                f"市场状态探测失败，中止攻防重研：{regime.get('error') or '状态不可用'}"
+            )
         _update(
             task_id,
-            message=(
-                f"当前状态 {regime.get('state')}，开始席位投票"
-                + ("（状态探测不可得，已回退 DEFENSIVE）" if not regime.get("available") else "")
-            ),
+            message=f"当前状态 {regime.get('state')}，开始席位投票",
             pct=25,
         )
         result = asyncio.run(
-            pipeline.deep_dive_seats(code, stage_context, str(regime.get("state")))
+            pipeline.deep_dive(
+                code,
+                stage_context,
+                include_detail=True,
+                regime_state=str(regime.get("state")),
+            )
         )
         _update(
             task_id,
@@ -709,39 +726,38 @@ def _execute(task_id: str, params: RunParams) -> None:
 
         pipeline = QuantPickerPipeline(settings=settings)
 
-        # 用户策略：载入代码，作为第 4 道关卡
+        # 用户策略：载入代码，作为第 4 道关卡（开启后不存在或载入失败直接报错中止）
         strategy_code: Optional[str] = None
         strategy_name: Optional[str] = None
         if params.strategy_id:
-            try:
-                from ..app import storage as app_storage
+            from ..app import storage as app_storage
 
-                row = app_storage.get_strategy(int(params.strategy_id))
-                if row is None:
-                    notes.append(f"用户策略 #{params.strategy_id} 不存在，已跳过策略把关")
-                else:
-                    strategy_code = row.get("code") or ""
-                    strategy_name = row.get("name")
-                    notes.append(
-                        f"已加载用户策略「{strategy_name}」（#{row.get('id')}），"
-                        f"模式 {params.strategy_mode}"
-                    )
-            except Exception as exc:  # noqa: BLE001
-                notes.append(f"用户策略载入失败，已跳过策略把关：{exc}")
+            row = app_storage.get_strategy(int(params.strategy_id))
+            if row is None or not str(row.get("code") or "").strip():
+                raise QuantPickerError(
+                    f"用户策略 #{params.strategy_id} 不存在或代码为空，中止选股"
+                )
+            strategy_code = str(row.get("code") or "")
+            strategy_name = row.get("name")
+            notes.append(
+                f"已加载用户策略「{strategy_name}」（#{row.get('id')}），"
+                f"模式 {params.strategy_mode}"
+            )
 
-        # 市场状态（确定性计算）：决定 Stage3 用哪套阈值，也是席位路由的输入。
-        # 探测不可得时回退 DEFENSIVE（等价于防守阈值），并把原因写进 notes。
+        # 市场状态（确定性计算）：探测失败时直接报错中止，不再隐式回退 DEFENSIVE。
         regime = current_regime()
         if params.regime_state:
             regime_state = str(params.regime_state)
-            notes.append(f"市场状态由人工指定为 {regime_state}（自动探测值为 {regime.get('state')}）")
+            notes.append(
+                f"市场状态由人工指定为 {regime_state}"
+                f"（自动探测值为 {regime.get('state') or '不可用'}）"
+            )
         else:
-            regime_state = str(regime.get("state") or "DEFENSIVE")
-            if not regime.get("available"):
-                notes.append(
-                    f"市场状态探测不可得，已回退 {regime_state}"
-                    f"（原因：{regime.get('error') or '未知'}）"
+            if not regime.get("available") or not regime.get("state"):
+                raise QuantPickerError(
+                    f"市场状态探测失败，中止选股：{regime.get('error') or '未知原因'}"
                 )
+            regime_state = str(regime.get("state"))
 
         _update(
             task_id,
@@ -782,21 +798,18 @@ def _execute(task_id: str, params: RunParams) -> None:
         if codes:
             _update(task_id, stage=STAGE_CLASSIFY, message="产业阶段分类", pct=50)
             for code in codes:
-                try:
-                    stage_details[code] = pipeline.classify(code)
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("阶段分类失败 %s: %s", code, _sanitize(exc, settings))
-                    stage_details[code] = {
-                        "stage_id": 3,
-                        "confidence": 0.0,
-                        "evidence": [],
-                        "matched_rules": {},
-                        "ticker": code,
-                    }
+                stage_details[code] = pipeline.classify(code)
 
             if params.deep_dive:
                 reports = asyncio.run(
-                    _deep_dive_all(pipeline, codes, stage_details, task_id, settings)
+                    _deep_dive_all(
+                        pipeline,
+                        codes,
+                        stage_details,
+                        task_id,
+                        settings,
+                        regime_state=regime_state,
+                    )
                 )
             else:
                 _update(
@@ -944,13 +957,14 @@ def _shallow_report(
     return {
         "ticker": code,
         "name": meta.get("name"),
+        "direction": None,
         "final_judgment": None,
         "final_confidence": None,
         "buy_zone": None,
         "sell_zone": None,
         "stop_loss": None,
         "macro_warnings": [],
-        "stage_id": int(stage_detail.get("stage_id") or 3),
+        "stage_id": stage_detail.get("stage_id"),
         "portfolio_action": None,
         "stage_detail": jsonable(stage_detail),
         "delphi": {
@@ -974,6 +988,7 @@ async def _deep_dive_all(
     stage_details: Dict[str, Dict[str, Any]],
     task_id: str,
     settings: Optional[Settings],
+    regime_state: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """逐只做德尔菲重研（并发上限沿用 CLI 的默认 3，避免打爆 LLM 限流）。"""
     workers = max(1, int(os.environ.get("QUANT_DEEP_WORKERS", "3")))
@@ -984,9 +999,14 @@ async def _deep_dive_all(
     async def one(code: str) -> Dict[str, Any]:
         nonlocal done
         stage_detail = stage_details.get(code) or {}
-        stage_id = int(stage_detail.get("stage_id") or 3)
+        stage_id = stage_detail.get("stage_id")
         async with semaphore:
-            payload = await pipeline.deep_dive(code, stage_id, include_detail=True)
+            payload = await pipeline.deep_dive(
+                code,
+                stage_id,
+                include_detail=True,
+                regime_state=regime_state,
+            )
         payload["stage_detail"] = jsonable(stage_detail)
         payload.setdefault("research", [])
         payload.setdefault("votes", [])
@@ -1003,9 +1023,13 @@ async def _deep_dive_all(
     reports: List[Dict[str, Any]] = []
     for code, result in zip(codes, results):
         if isinstance(result, BaseException):
+            if isinstance(result, (AuthError, DataRateLimitError)):
+                raise result
             log.warning("德尔菲重研失败 %s: %s", code, _sanitize(result, settings))
             continue
         reports.append(result)
+    if codes and not reports:
+        raise QuantPickerError("全部候选股德尔菲重研失败（LLM 不可用或全部失败），中止任务")
     return reports
 
 

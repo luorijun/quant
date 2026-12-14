@@ -222,10 +222,6 @@ def sources() -> Dict[str, Any]:
     unavailable = {
         item["name"] for item in (realtime + history + fundamentals + macro) if not item["available"]
     }
-    if "AlphaFeed" in unavailable or "TickFlow" in unavailable:
-        notes.append(
-            "AlphaFeed / TickFlow 为专有通道，未安装适配器：实时行情自动降级到 Hengsheng / akshare，不影响选股口径。"
-        )
     if "Hengsheng" in unavailable:
         notes.append(
             "Hengsheng 连接器不可用（mcode-tools 不在 PATH）：实时价与日线历史回落到 akshare/baostock，稳定性略降。"
@@ -236,8 +232,6 @@ def sources() -> Dict[str, Any]:
         )
     if "Baostock" in unavailable:
         notes.append("Baostock 未安装：历史行情备援通道减少，历史数据主要依赖 Hengsheng / akshare。")
-    if "tradingview" in unavailable:
-        notes.append("tradingview 未安装适配器：宏观备用通道不可用，主通道已覆盖 US10Y / GPR / 欧元区利差。")
     if "fred" in unavailable:
         notes.append(
             "FRED 不可用：US10Y（美国 10 年期国债收益率）改走 akshare 中债美债通道；"
@@ -249,9 +243,7 @@ def sources() -> Dict[str, Any]:
             "再取不到才跳过折现率校准（不猜测数值），缺失项见运行结果的 macro_missing。"
         )
     notes.append(
-        "GPR 走 Caldara-Iacoviello 官方月度指数、欧元区利差走 ECB IRS（都是公开源）；"
-        "DOUGHCON 哨兵无公开源，用 GPR 跳升做代理（显式标注 source=proxy:*）；"
-        "华强北现货无公开源，对应校准按铁律跳过并写进 macro_warnings。"
+        "GPR 走 Caldara-Iacoviello 官方月度指数、欧元区利差仅采用 ECB 法德 10Y 真实利差（法国缺失则标记不可用，不用意大利替代）。"
     )
 
     latest = runner.get_latest_result()
@@ -542,10 +534,11 @@ def _report_row(report: Dict[str, Any]) -> List[str]:
     )
     if not missing_names and missing:
         missing_names = "、".join(str(item) for item in missing)
+    stage_id = stage_detail.get("stage_id", report.get("stage_id"))
     return [
         _fmt(report.get("ticker")),
         _fmt(report.get("name")),
-        _fmt(report.get("final_judgment")),
+        _fmt(report.get("direction") or report.get("final_judgment")),
         _fmt(report.get("final_confidence")),
         _fmt(dq.get("completeness")),
         _fmt(dq.get("factor")),
@@ -555,7 +548,7 @@ def _report_row(report: Dict[str, Any]) -> List[str]:
         _fmt(_zone(report.get("sell_zone"), "low")),
         _fmt(_zone(report.get("sell_zone"), "high")),
         _fmt(report.get("stop_loss")),
-        _fmt(stage_detail.get("stage_id", report.get("stage_id"))),
+        "" if stage_id is None else _fmt(stage_id),
         _fmt(report.get("portfolio_action")),
         _fmt(metrics.get("price")),
         _fmt(metrics.get("pe_ttm")),

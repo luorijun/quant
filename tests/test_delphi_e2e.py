@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from quant_picker.analysis.delphi import DelphiEngine  # noqa: E402
 from quant_picker.config import load_spec  # noqa: E402
+from quant_picker.errors import QuantPickerError  # noqa: E402
 
 OFFENSIVE_SEATS = ("serenity", "leopold", "livermore")
 DEFENSIVE_SEATS = ("buffett", "munger", "graham")
@@ -259,14 +260,8 @@ def test_long_without_stop_loss_is_downgraded():
     assert result["seat_outputs"]["chanlun"]["confidence"] == 0.0
 
 
-def test_auxiliary_pending_weight_is_reported(engine):
-    result = _run(engine)
-    assert any("auxiliary_weight" in w for w in result["warnings"])
-    assert result["auxiliary_votes"] == []
-
-
-def test_no_valid_opinion_is_reported_as_undecided(engine):
-    """零票时必须报「不可判定」，不得伪装成「观察」结论。"""
+def test_no_valid_opinion_fails_fast(engine):
+    """零票时必须直接 fail-fast 报错，不得伪装成「观察」结论；确定性缠论结构独立可用。"""
     spec = load_spec()
     router = _FakeRouter()
 
@@ -275,12 +270,11 @@ def test_no_valid_opinion_is_reported_as_undecided(engine):
 
     router.complete_json = boom
     eng = DelphiEngine(spec=spec, router=router)
-    result = _run(eng, "OFFENSIVE")
-    final = result["synthesis"]["final"]
-    assert final["valid_opinions"] == 0
-    assert any("无有效席位意见" in w for w in result["warnings"]), result["warnings"]
-    # 确定性部分仍必须照常产出（缠论结构不依赖 LLM）
-    assert "structure_ok" in result["chanlun_structure"]
+    with pytest.raises(QuantPickerError):
+        _run(eng, "OFFENSIVE")
+
+    chan = asyncio.run(eng._chanlun_facts("600941", 12.0))
+    assert "structure_ok" in chan
 
 
 def test_risk_budget_and_hedge_are_deterministic(engine):

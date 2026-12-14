@@ -295,7 +295,8 @@ def load_spot_snapshot(registry: Optional[ProviderRegistry] = None) -> Optional[
 # v2 = 增加 goodwill_to_equity（新浪资产负债表）
 # v3 = 增加 dividend_yield（新浪分红明细）、fcf（财务摘要每股自由现金流 / 新浪现金流量表）
 # v4 = FCF 总股本口径改为「同源总市值/现价 -> 东财总股本 -> 深市名录」，并对金融行业停用 OCF 口径
-_FUNDAMENTALS_CACHE_VERSION = 4
+# v5 = 两阶段补全（过滤前截断高成本接口；资金流移至 Stage 3、产业阶段/员工移至 Stage 3 后 Top 10）
+_FUNDAMENTALS_CACHE_VERSION = 5
 
 
 def _cache_path(name: str) -> Path:
@@ -331,14 +332,14 @@ def enrich_fundamentals(
     use_cache: bool = True,
     timeout: Optional[int] = None,
     workers: int = 4,
-    market_data: Optional[Dict[str, Dict[str, float]]] = None,
+    market_data: Optional[Dict[str, Dict[str, Any]]] = None,
+    debt_ratio_max: Optional[float] = None,
+    pe_cut: Optional[float] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """逐股补全基本面（行业/上市时间/ROE/负债率/商誉/股息/FCF/资金流）。
+    """逐股补全基本面（两阶段：先拉 ROE/负债率并剪枝未过 Stage 1 的标的，再拉股息/FCF/商誉）。
 
-    limit 控制单次请求量——全市场逐股拉取不现实，这里只对漏斗候选集补全。
-    timeout/workers 防止个别数据源不可达时无限等待（单只超时即跳过该只）。
-    market_data 是快照里的现价/总市值（代码 -> {"price":…, "total_mv":…}），
-    用来给股息率与 FCF 提供一致的分母口径，省掉逐股重复取价。
+    资金流与产业阶段/员工人数不在此全量拉取：
+    资金流在 Stage 3 复用已下载日线补全；产业阶段与员工人数在 Stage 3 输出 Top ~10 后再补全。
     """
     reg = registry or ProviderRegistry()
     code_list = [str(c).zfill(6) for c in codes][:limit]
@@ -351,10 +352,10 @@ def enrich_fundamentals(
 
     for code in code_list:
         cached = cache.get(code)
-        # 旧缓存（没有商誉/股息/FCF/归母权益/阶段输入字段）视为未完成，需要重新补全
+        # 旧缓存或非完整记录视为未完成，需要重新补全
         if cached is not None and all(
             key in cached
-            for key in ("goodwill_to_equity", "dividend_yield", "fcf", "equity", "stage_report_period")
+            for key in ("debt_ratio", "goodwill_to_equity", "dividend_yield", "fcf", "equity")
         ):
             result[code] = cached
         else:
@@ -366,31 +367,44 @@ def enrich_fundamentals(
     log.info("基本面补全：命中缓存 %d，需要拉取 %d（并发 %d，单只超时 %ss）", len(result), len(to_fetch), workers, timeout)
 
     def _fetch(code: str) -> Dict[str, Any]:
+        quote = (market_data or {}).get(code) or {}
+        price = quote.get("price")
+        total_mv = quote.get("total_mv")
+        snap_pe = quote.get("pe_ttm")
+        snap_pb = quote.get("pb")
+        has_industry = bool(quote.get("has_industry"))
+        skip_valuation = (
+            snap_pe is not None
+            and snap_pb is not None
+            and total_mv is not None
+        )
+
         try:
-            data = reg.get_fundamentals(code)
+            data = reg.get_fundamentals(
+                code,
+                skip_valuation=skip_valuation,
+                skip_industry=has_industry,
+            )
         except Exception as exc:  # noqa: BLE001
             log.warning("基本面补全失败 %s: %s", code, exc)
             data = {"code": code}
 
-        quote = (market_data or {}).get(code) or {}
-        price = quote.get("price")
-        total_mv = quote.get("total_mv")
+        if data.get("pe_ttm") is None and snap_pe is not None:
+            data["pe_ttm"] = snap_pe
+        if data.get("pb") is None and snap_pb is not None:
+            data["pb"] = snap_pb
+        if data.get("total_mv") is None and total_mv is not None:
+            data["total_mv"] = total_mv
 
-        # 主力资金流：实测通道（东财 moneyflow）优先，不可用时回落到成交额方向代理。
-        # 取不到就写 None（不编造数值），由上层按「数据不可得」跳过该条规则。
-        try:
-            flow_detail = reg.get_main_flow_detail(code)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("资金流补全失败 %s: %s", code, exc)
-            flow_detail = None
-        if flow_detail is not None:
-            data["main_outflow_5d_ratio"] = flow_detail.get("outflow_ratio")
-            data["main_outflow_source"] = flow_detail.get("source")
-            for note in flow_detail.get("notes") or []:
-                log.debug("资金流口径 %s: %s", code, note)
-        else:
-            data["main_outflow_5d_ratio"] = None
-            data["main_outflow_source"] = None
+        # 阶段 1 早停剪枝：已明显触发负债率或动态 PE 硬排除的标的，不再拉取高成本股息/FCF/商誉，也不污染完整缓存
+        debt = data.get("debt_ratio")
+        pe = data.get("pe_ttm")
+        if debt_ratio_max is not None and debt is not None and debt > debt_ratio_max:
+            data["_early_exit"] = "debt_ratio"
+            return data
+        if pe_cut is not None and pe is not None and (pe <= 0 or pe > pe_cut):
+            data["_early_exit"] = "pe"
+            return data
 
         # 股息率：近 12 个月已实施现金分红 / 现价。取不到写 None。
         try:
@@ -412,37 +426,7 @@ def enrich_fundamentals(
         data["fcf"] = cashflow_detail.get("fcf") if cashflow_detail else None
         data["fcf_source"] = cashflow_detail.get("source") if cashflow_detail else None
 
-        # 产业阶段输入：营收 / 资本开支 / 合同负债 / 人工成本。
-        # 规则引擎要这些字段才能判出 Stage1/2/3，否则永远兜底 Stage3（置信度 0.2）。
-        try:
-            stage_detail = reg.get_stage_inputs(code)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("产业阶段输入补全失败 %s: %s", code, exc)
-            stage_detail = None
-        stage_keys = (
-            "revenue",
-            "rev_growth",
-            "capex",
-            "capex_intensity",
-            "backlog_months",
-            "prepaid_growth",
-            "labor_cash",
-            "labor_cost_growth",
-            "headcount_growth",
-            "staff_num",
-            "staff_report_date",
-            "headcount_source",
-            "ocf",
-            "net_profit",
-            "cash_conversion",
-        )
-        for key in stage_keys:
-            data[key] = stage_detail.get(key) if stage_detail else None
-        data["stage_proxy_fields"] = list(stage_detail.get("proxy_fields") or []) if stage_detail else []
-        data["stage_report_period"] = stage_detail.get("report_period") if stage_detail else None
-
-        # 商誉/净资产：逐股接口（慢，约 1~3 秒/只），只对补全额度内的候选股调用；
-        # 取不到就写 None（不编造数值），由上层按「数据不可得」跳过该条硬排除。
+        # 商誉/净资产：逐股接口（慢，约 1~3 秒/只），仅对通过基础剪枝的候选股调用；
         # 同一个新浪资产负债表里已经拿到归母权益，顺手用它补 PB（总市值 / 归母权益）。
         try:
             goodwill_detail = reg.get_goodwill_detail(code)
@@ -473,49 +457,105 @@ def enrich_fundamentals(
                 except Exception as exc:  # noqa: BLE001
                     log.warning("基本面补全跳过 %s（超时或失败）: %s", code, exc)
                     continue
+                early_exit = bool(data.pop("_early_exit", None))
                 result[code] = data
-                cache[code] = data
-                done += 1
-                if done % 20 == 0:
-                    log.info("  基本面补全进度 %d/%d", done, len(to_fetch))
-                    if use_cache:
-                        _save_cache("fundamentals", cache)
+                if not early_exit:
+                    cache[code] = data
+                    done += 1
+                    if done % 20 == 0:
+                        log.info("  基本面补全进度 %d/%d", done, len(to_fetch))
+                        if use_cache:
+                            _save_cache("fundamentals", cache)
 
     if use_cache and done:
         _save_cache("fundamentals", cache)
     return result
 
 
-def _main_net_outflow_5d(code: str) -> Optional[float]:
-    """近 5 日主力资金净流出占比（净流出额 / 5 日成交额）。
+def enrich_main_flows(
+    codes: Iterable[str],
+    histories: Optional[Dict[str, Any]] = None,
+    registry: Optional[ProviderRegistry] = None,
+    workers: int = 4,
+) -> Dict[str, Dict[str, Any]]:
+    """在 Stage 3 补全主力资金净流出占比（复用已下载的日线历史做代理口径）。"""
+    reg = registry or ProviderRegistry()
+    hist_map = histories or {}
+    code_list = [normalize_code(c) for c in codes]
+    code_list = [c for c in code_list if c]
+    if not code_list:
+        return {}
 
-    已废弃：东财 moneyflow 表没有「成交额」列，这条老口径一直取不到值。
-    现在由 ``ProviderRegistry.get_main_flow_detail`` 承担——东财「主力净流入-净占比」
-    实测优先，不可达时回落到成交额方向代理。保留函数仅作兼容。
-    """
-    try:
-        import pandas as pd  # noqa: PLC0415
+    def _one(code: str) -> tuple[str, Dict[str, Any]]:
+        try:
+            detail = reg.get_main_flow_detail(code, history=hist_map.get(code))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("资金流补全失败 %s: %s", code, exc)
+            detail = None
+        return code, {
+            "main_outflow_5d_ratio": detail.get("outflow_ratio") if detail else None,
+            "main_outflow_source": detail.get("source") if detail else None,
+        }
 
-        from quant_picker.data._akshare_compat import fetch_individual_fund_flow  # noqa: PLC0415
+    out: Dict[str, Dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for code, item in pool.map(_one, code_list):
+            out[code] = item
+    return out
 
-        market = "sh" if code.startswith(("6", "5")) else "sz"
-        df = fetch_individual_fund_flow(code, market=market)
-        if df is None or df.empty:
-            return None
-        net_col = next((c for c in df.columns if "主力净流入-净额" in str(c)), None)
-        amount_col = next((c for c in df.columns if "成交额" in str(c)), None)
-        if net_col is None or amount_col is None:
-            return None
-        tail = df.tail(5)
-        net = pd_numeric(tail[net_col]).sum()
-        amount = pd_numeric(tail[amount_col]).sum()
-        if not amount or pd.isna(amount) or amount <= 0:
-            return None
-        outflow = max(0.0, -float(net))
-        return outflow / float(amount)
-    except Exception as exc:  # noqa: BLE001
-        log.debug("主力资金流获取失败 %s: %s", code, exc)
-        return None
+
+def enrich_stage_inputs(
+    codes: Iterable[str],
+    registry: Optional[ProviderRegistry] = None,
+    workers: int = 4,
+) -> Dict[str, Dict[str, Any]]:
+    """在 Stage 3 输出后，仅对最终候选（Top ~10）补全产业阶段分类输入（含财报与员工人数）。"""
+    reg = registry or ProviderRegistry()
+    code_list = [normalize_code(c) for c in codes]
+    code_list = [c for c in code_list if c]
+    if not code_list:
+        return {}
+
+    stage_keys = (
+        "revenue",
+        "rev_growth",
+        "capex",
+        "capex_intensity",
+        "backlog_months",
+        "prepaid_growth",
+        "labor_cash",
+        "labor_cost_growth",
+        "headcount_growth",
+        "staff_num",
+        "staff_report_date",
+        "headcount_source",
+        "ocf",
+        "net_profit",
+        "cash_conversion",
+    )
+
+    def _one(code: str) -> tuple[str, Dict[str, Any]]:
+        try:
+            detail = reg.get_stage_inputs(code)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("产业阶段输入补全失败 %s: %s", code, exc)
+            detail = None
+        item: Dict[str, Any] = {
+            key: (detail.get(key) if detail else None) for key in stage_keys
+        }
+        item["stage_proxy_fields"] = (
+            list(detail.get("proxy_fields") or []) if detail else []
+        )
+        item["stage_report_period"] = (
+            detail.get("report_period") if detail else None
+        )
+        return code, item
+
+    out: Dict[str, Dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for code, item in pool.map(_one, code_list):
+            out[code] = item
+    return out
 
 
 # ==========================================
@@ -623,25 +663,40 @@ def build_universe(
         df["list_date"] = None
         log.warning("全市场名录不可得，上市日期与行业留空（相关规则将被跳过并记录告警）")
 
+    df["list_days"] = _list_days(df)
+
+    thresholds = dict(spec_get(spec, "screener_engine.thresholds", {}) or {})
+    if regime_state:
+        overlay = spec_get(
+            spec, f"screener_engine.thresholds_by_regime.{regime_state}", None
+        )
+        if overlay:
+            thresholds.update(overlay)
+    pe_ratio = float(thresholds.get("pe_vs_median", 0.8))
+    ipo_min = int(thresholds.get("ipo_min_days", 365))
+    debt_max = float(thresholds.get("debt_ratio_max", 0.60))
+
     # 先用快照做一次粗筛，只对候选集做逐股补全（补全成本高）
+    base_mask = (~df["is_st"]) & (~df["suspended"])
+    if df["list_days"] is not None and df["list_days"].notna().any():
+        base_mask = base_mask & (df["list_days"].isna() | (df["list_days"] >= ipo_min))
+
+    market_median_pe: Optional[float] = None
+    pe_cut: Optional[float] = None
     if "pe_ttm" in df.columns and df["pe_ttm"].notna().any():
-        pe_median = float(df["pe_ttm"].median())
-        pe_ratio = float(spec_get(spec, "screener_engine.thresholds.pe_vs_median", 0.8))
-        if regime_state:
-            overlay = spec_get(
-                spec, f"screener_engine.thresholds_by_regime.{regime_state}", None
-            )
-            if overlay and "pe_vs_median" in overlay:
-                pe_ratio = float(overlay["pe_vs_median"])
-        pe_cut = pe_median * pe_ratio
-        pre = df[
-            (~df["is_st"])
-            & (~df["suspended"])
-            & (df["pe_ttm"].isna() | (df["pe_ttm"] > 0) | (df["pe_ttm"] <= pe_cut))
-        ].copy()
+        valid_pe = df["pe_ttm"].where(df["pe_ttm"] > 0)
+        if valid_pe.notna().any():
+            market_median_pe = float(valid_pe.median())
+            pe_cut = market_median_pe * pe_ratio
+            pre = df[
+                base_mask
+                & (df["pe_ttm"].isna() | ((df["pe_ttm"] > 0) & (df["pe_ttm"] <= pe_cut)))
+            ].copy()
+        else:
+            pre = df[base_mask].copy()
     else:
         log.warning("快照缺少 PE 字段，跳过快照级 PE 粗筛")
-        pre = df[(~df["is_st"]) & (~df["suspended"])].copy()
+        pre = df[base_mask].copy()
     if "total_mv" in pre.columns and pre["total_mv"].notna().any():
         candidates = pre.sort_values("total_mv", ascending=False).head(enrich_limit)["code"].tolist()
     elif "amount" in pre.columns and pre["amount"].notna().any():
@@ -651,7 +706,14 @@ def build_universe(
     else:
         candidates = pre["code"].tolist()[:enrich_limit]
 
-    enriched = enrich_fundamentals(candidates, registry=reg, limit=enrich_limit, market_data=_market_data(pre))
+    enriched = enrich_fundamentals(
+        candidates,
+        registry=reg,
+        limit=enrich_limit,
+        market_data=_market_data(pre),
+        debt_ratio_max=debt_max,
+        pe_cut=pe_cut,
+    )
     if enriched:
         fund = pd.DataFrame(list(enriched.values()))
         fund = fund.drop_duplicates(subset=["code"])
@@ -686,33 +748,38 @@ def build_universe(
 
     if "industry" in df.columns:
         df["sw_l1"] = df["industry"].map(sw_l1)
-    df["list_days"] = _list_days(df)
+    if "list_days" not in df.columns or df["list_days"].isna().all():
+        df["list_days"] = _list_days(df)
+    if market_median_pe is not None:
+        df.attrs["market_median_pe"] = market_median_pe
     return df
 
 
-def _market_data(df: Any) -> Dict[str, Dict[str, float]]:
-    """从快照取现价/总市值，供股息率与 FCF 用一致的分母口径。
-
-    同一张快照里取，避免逐股重复请求，也避免不同来源的价格/市值口径打架。
-    """
-    out: Dict[str, Dict[str, float]] = {}
+def _market_data(df: Any) -> Dict[str, Dict[str, Any]]:
+    """从快照取现价/总市值/PE/PB/行业状态，供下游复用并跳过重复请求。"""
+    out: Dict[str, Dict[str, Any]] = {}
     if df is None or getattr(df, "empty", True) or "code" not in df.columns:
-        return out
-    has_price = "price" in df.columns
-    has_mv = "total_mv" in df.columns
-    if not has_price and not has_mv:
         return out
     for row in df.to_dict("records"):
         code = normalize_code(row.get("code"))
         if not code:
             continue
-        item: Dict[str, float] = {}
+        item: Dict[str, Any] = {}
         price = row.get("price")
         if price is not None and price == price and price > 0:
             item["price"] = float(price)
         mv = row.get("total_mv")
         if mv is not None and mv == mv and mv > 0:
             item["total_mv"] = float(mv)
+        pe_ttm = row.get("pe_ttm")
+        if pe_ttm is not None and pe_ttm == pe_ttm:
+            item["pe_ttm"] = float(pe_ttm)
+        pb = row.get("pb")
+        if pb is not None and pb == pb:
+            item["pb"] = float(pb)
+        ind = row.get("industry")
+        if ind is not None and str(ind).strip() not in ("", "None", "nan"):
+            item["has_industry"] = True
         if item:
             out[code] = item
     return out
@@ -736,5 +803,7 @@ __all__ = [
     "SUPPORTED_PREFIXES",
     "load_spot_snapshot",
     "enrich_fundamentals",
+    "enrich_main_flows",
+    "enrich_stage_inputs",
     "build_universe",
 ]

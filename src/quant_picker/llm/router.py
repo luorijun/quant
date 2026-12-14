@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 from ..config import RoutingDecision, Settings, load_spec, resolve_llm_routing
-from ..errors import AuthError, DataRateLimitError, JsonTruncationError, QuantPickerError
+from ..errors import AuthError, DataRateLimitError, JsonTruncationError
 
 log = logging.getLogger(__name__)
 
@@ -210,7 +210,7 @@ class LLMRouter:
         """要求模型返回 JSON 对象，按截断重试阶梯处理失败。
 
         ``timeout`` 是**单次** HTTP 调用的超时秒数（不传则沿用 litellm 默认 600s）；
-        ``max_steps`` 限制重试阶梯长度（不传则用完整 4 级）。
+        ``max_steps`` 限制重试阶梯长度（不传则用完整 3 级）。
         """
         if not self.settings.minimax_api_key:
             # 与 complete_text 保持一致：缺凭据直接失败，不要白发一次 401 请求
@@ -219,7 +219,6 @@ class LLMRouter:
         ladder: List[Dict[str, Any]] = [
             {"max_tokens": max_tokens, "temperature": temperature, "thinking": None, "json": True},
             {"max_tokens": max(8192, max_tokens), "temperature": temperature, "thinking": None, "json": True},
-            {"max_tokens": max(8192, max_tokens), "temperature": 0.0, "thinking": None, "json": True},
             {"max_tokens": max(8192, max_tokens), "temperature": 0.0, "thinking": "disabled", "json": True},
         ]
         if max_steps:
@@ -246,6 +245,16 @@ class LLMRouter:
                 last_error = exc
                 if isinstance(exc, (AuthError, DataRateLimitError)):
                     raise
+                if self._is_rate_limit(exc):
+                    raise DataRateLimitError(
+                        "LLM 429 限流：不要立即重试，请降低并发或切换模型",
+                        {"tier": tier, "error": str(exc)[:300]},
+                    ) from exc
+                if self._is_auth_error(exc):
+                    raise AuthError(
+                        "LLM 鉴权失败：检查 MINIMAX_API_BASE 是否与 API_KEY 匹配且以 /v1 结尾",
+                        {"base": self.settings.minimax_api_base, "error": str(exc)[:300]},
+                    ) from exc
                 if not self._is_truncation(exc) and not isinstance(exc, JsonTruncationError):
                     log.warning("LLM 调用失败(非截断)，不重试: %s", exc)
                     raise
@@ -256,77 +265,6 @@ class LLMRouter:
         raise JsonTruncationError(
             "JSON 重试阶梯全部失败",
             {"error": str(last_error)[:300] if last_error else "unknown"},
-        )
-
-
-    # ---------------------------------------------------------------
-    # 结构化输出（方案 F12）
-    # ---------------------------------------------------------------
-    def complete_structured(
-        self,
-        messages: List[Dict[str, str]],
-        response_model: Any,
-        tier: str = "research_agents",
-        max_tokens: int = 4096,
-        temperature: float = 0.3,
-        max_retries: int = 3,
-        timeout: Optional[int] = None,
-    ) -> Any:
-        """要求模型返回符合 pydantic 模型的结构，并返回**已校验的模型实例**。
-
-        方案 F12 原本依赖 ``instructor`` 包。本机离线轮子里没有该包，且项目要求
-        「零新增依赖 / 离线可用」，因此这里用**原生实现等价语义**：
-
-        * Instructor：格式或语义校验失败 → 把 ``ValidationError`` 回注给模型自修复；
-        * 本实现：同样回注 + 重试（默认 3 次），外层仍套 MODULE 6 的 JSON 截断阶梯。
-
-        两次失败的责任边界不同：
-        * 截断（token 不够）由 ``complete_json`` 的阶梯处理；
-        * 校验失败（字段缺失/类型不对/违反契约）由这里的回注重试处理。
-        """
-        from pydantic import ValidationError  # noqa: PLC0415
-
-        current = list(messages)
-        last_error: Optional[Exception] = None
-        for attempt in range(max(1, int(max_retries))):
-            try:
-                data, _ = self.complete_json(
-                    current,
-                    tier=tier,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    timeout=timeout,
-                )
-            except (AuthError, DataRateLimitError):
-                raise
-            except Exception as exc:  # noqa: BLE001
-                last_error = exc
-                log.warning("结构化输出调用失败 (第 %d 次): %s", attempt + 1, exc)
-                continue
-            try:
-                return response_model.model_validate(data)
-            except ValidationError as exc:
-                last_error = exc
-                log.warning(
-                    "结构化校验失败 (第 %d 次): %s", attempt + 1, str(exc)[:200]
-                )
-                # 把错误回注给模型自修复（Instructor 的核心行为）
-                current = current + [
-                    {
-                        "role": "user",
-                        "content": (
-                            "上一次输出不符合约定的 JSON 结构，校验错误如下：\n"
-                            f"{str(exc)[:1200]}\n\n"
-                            "请只输出修正后的 JSON 对象，不要解释、不要 markdown 代码块。"
-                        ),
-                    }
-                ]
-        raise QuantPickerError(
-            "结构化输出多次重试仍未通过校验",
-            {
-                "model": getattr(response_model, "__name__", str(response_model)),
-                "error": str(last_error)[:400] if last_error else "unknown",
-            },
         )
 
 

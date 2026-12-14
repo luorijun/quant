@@ -20,9 +20,9 @@ class StageId(IntEnum):
 
 
 class FinalJudgment(str, Enum):
-    UNDERVALUED = "undervalued"
-    FAIRLY_VALUED = "fairly_valued"
-    OVERVALUED = "overvalued"
+    LONG = "long"
+    WATCH = "watch"
+    AVOID = "avoid"
 
 
 class PortfolioAction(str, Enum):
@@ -53,41 +53,9 @@ class AgentResearchOutput(BaseModel):
     score: float = Field(ge=0.0, le=1.0, description="0~1 的看多程度")
     confidence: float = Field(ge=0.0, le=1.0, description="0 表示超时/数据冲突丢弃")
     evidence_list: List[str] = Field(default_factory=list)
-    stage_context: int = Field(default=int(StageId.CONVERGENCE), description="1, 2, or 3")
+    stage_context: Optional[int] = Field(default=None, description="1, 2, 3, or None")
     role: str = ""
     expert_weight: float = 1.0
-
-
-class VoteOutput(BaseModel):
-    """投票 agent 的输出。"""
-
-    voter_id: str
-    buy_low: float
-    buy_high: float
-    sell_low: float
-    sell_high: float
-    stop_loss: float
-    judgment: FinalJudgment = FinalJudgment.FAIRLY_VALUED
-    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
-    rationale: str = ""
-
-
-class DelphiResult(BaseModel):
-    """德尔菲单股重研结果。"""
-
-    ticker: str
-    stage_id: int
-    rounds: int = 0
-    consensus_score: float = 0.0
-    judgment: FinalJudgment = FinalJudgment.FAIRLY_VALUED
-    confidence: float = 0.0
-    buy_zone: Zone
-    sell_zone: Zone
-    stop_loss: float = 0.0
-    research_outputs: List[AgentResearchOutput] = Field(default_factory=list)
-    votes: List[VoteOutput] = Field(default_factory=list)
-    warnings: List[str] = Field(default_factory=list)
-    source: str = "local"
 
 
 class MacroSnapshot(BaseModel):
@@ -97,10 +65,7 @@ class MacroSnapshot(BaseModel):
     gpr_index: Optional[float] = Field(default=None, description="地缘政治风险指数")
     gpr_percentile: Optional[float] = Field(default=None, description="GPR 历史分位 0~100")
     eu_spread_bp: Optional[float] = Field(default=None, description="法国-德国国债利差(bp)")
-    pizzint_level: Optional[float] = Field(default=None, description="DOUGHCON 哨兵档位")
-    pizzint_jumped: Optional[bool] = Field(default=None, description="哨兵档位是否跳升")
-    huaqiangbei_divergence: Optional[bool] = Field(default=None, description="华强北现货与合约价背离")
-    industry: Optional[str] = Field(default=None, description="用于华强北指标的个股行业")
+    industry: Optional[str] = Field(default=None, description="个股行业")
     missing: List[str] = Field(default_factory=list)
 
 
@@ -110,11 +75,11 @@ class FinalReportSchema(BaseModel):
     ticker: str
     final_judgment: FinalJudgment
     final_confidence: float = Field(ge=0.0, le=1.0)
-    buy_zone: Zone
-    sell_zone: Zone
-    stop_loss: float
+    buy_zone: Optional[Zone] = None
+    sell_zone: Optional[Zone] = None
+    stop_loss: Optional[float] = None
     macro_warnings: List[str] = Field(default_factory=list)
-    stage_id: int
+    stage_id: Optional[int] = None
     portfolio_action: PortfolioAction = PortfolioAction.NEW
 
 
@@ -144,8 +109,6 @@ __all__ = [
     "PortfolioAction",
     "Zone",
     "AgentResearchOutput",
-    "VoteOutput",
-    "DelphiResult",
     "MacroSnapshot",
     "FinalReportSchema",
     "PortfolioAllocation",

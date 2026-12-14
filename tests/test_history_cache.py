@@ -107,25 +107,28 @@ def test_fetch_worker_picks_up_fresh_per_code_caches(tmp_path, monkeypatch):
     assert data["600690"] == "frame-600690"
 
 
-def test_pipeline_fills_gap_from_per_code_cache(monkeypatch):
-    """批量结果里缺的代码，退回逐股磁盘缓存补齐。"""
+def test_pipeline_load_histories_reads_subprocess_batch(tmp_path, monkeypatch):
+    """pipeline._load_histories 仅读取子进程写出的聚合文件（不再维护进程内/逐股二次兜底）。"""
+    import subprocess
+    from types import SimpleNamespace
+
     import pandas as pd
 
     from quant_picker.pipeline import QuantPickerPipeline
 
+    monkeypatch.setenv("QUANT_CACHE_DIR", str(tmp_path))
     pipeline = QuantPickerPipeline()
     frame = pd.DataFrame({"date": ["2026-01-01"], "close": [10.0]})
 
-    class _Registry:
-        def get_cached_history(self, code):
-            if code == "600519":
-                return frame
-            return None
+    def fake_run(*args, **kwargs):
+        out = tmp_path / "history" / "_batch.pkl"
+        _write_batch(out, {"600519": frame})
+        return SimpleNamespace(returncode=0, stderr="")
 
-    pipeline.registry = _Registry()
-    out = pipeline._load_cached_histories(["600519", "000001"])
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    out = pipeline._load_histories(["600519", "000001"])
     assert list(out) == ["600519"]
-    assert out["600519"] is frame
+    assert out["600519"].equals(frame)
 
 
 if __name__ == "__main__":  # pragma: no cover

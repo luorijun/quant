@@ -1,11 +1,10 @@
 """恒生/同花顺行情连接器适配（hengsheng_market Connector）。
 
-规约 `data_pipeline_priority` 里的 AlphaFeed / TickFlow 是专有实时行情通道，
-本机实测东方财富快照接口不可达；MCode 的 `hengsheng_market` 连接器提供了等价的
-沪深 A 股实时行情与历史日线，因此把它作为**最高优先级**通道接入：
+规约 `data_pipeline_priority` 中 MCode 的 `hengsheng_market` 连接器提供了
+沪深 A 股实时行情与历史日线，在实时链作为最高优先级通道接入，历史链作为兜底：
 
-    实时价：Hengsheng -> AlphaFeed -> TickFlow -> akshare
-    历史价：Hengsheng -> Baostock -> Tushare Pro -> akshare
+    实时价：Hengsheng -> akshare
+    历史价：akshare -> Baostock -> Hengsheng -> Tushare Pro
 
 连接器通过 `mcode-tools connector call` 调用（stdio 子进程，无 shell 转义问题）。
 """
@@ -202,44 +201,21 @@ class HengshengClient:
 
         连接器约束（实测）：**复权口径 + 含当日区间** 会返回
         LIVE_ADJUSTMENT_UNSUPPORTED（当日复权因子尚未落地）；
-        只有不复权查询才能把当日行情并进日线。
-        因此降级链的顺序很重要——先试"后复权 + 到上一交易日"（一次成功且口径正确），
-        不要再先试那个必然被拒的组合：每次多打一次 CLI 都会放大并发/单实例失败。
-            1) 后复权 + 到上一交易日   <- 首选，口径正确（与 Baostock adjustflag=2 一致）
-            2) 不复权 + 到当日         <- 次选，能含当日行情，但跨除权日的历史不可比
-            3) 后复权 + 到当日         <- 最后兜底（会被拒）
+        只请求「后复权 + 到上一交易日」，绝不退化到不复权序列（不复权会破坏 GARCH/MA200）。
         """
         end = end or datetime.now().strftime("%Y-%m-%d")
         start = start or (datetime.now() - timedelta(days=420)).strftime("%Y-%m-%d")
         prev_day = (datetime.strptime(end, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
-        base = {
-            "symbol": to_symbol(code),
-            "startDate": start,
-            "endDate": end,
-            "adjustment": adjustment,
-            "warmupBars": warmup_bars,
-        }
-
-        attempts = [
-            dict(base, endDate=prev_day),
-            dict(base, adjustment="none"),
-            dict(base),
-        ]
-        last_error: Optional[Exception] = None
-        for index, args in enumerate(attempts):
-            try:
-                return self.call(TOOL_DAILY, args)
-            except RuntimeError as exc:
-                if "LIVE_ADJUSTMENT_UNSUPPORTED" not in str(exc):
-                    raise
-                last_error = exc
-                log.info(
-                    "连接器拒绝 %s 复权口径（%s），降级重试（第 %d 次）",
-                    args["adjustment"],
-                    code,
-                    index + 1,
-                )
-        raise last_error  # pragma: no cover
+        return self.call(
+            TOOL_DAILY,
+            {
+                "symbol": to_symbol(code),
+                "startDate": start,
+                "endDate": prev_day,
+                "adjustment": adjustment,
+                "warmupBars": warmup_bars,
+            },
+        )
 
     def search(self, query: str, limit: int = 5) -> Dict[str, Any]:
         return self.call(TOOL_SEARCH, {"query": query, "limit": limit})

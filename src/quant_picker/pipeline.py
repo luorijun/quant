@@ -9,6 +9,7 @@ import asyncio
 import logging
 import math
 import os
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -19,16 +20,19 @@ from .analysis.delphi import DelphiEngine
 from .analysis.stage_classifier import classify_stage as classify_stage_rule
 from .config import Settings, cache_dir, load_spec
 from .data.providers import ProviderRegistry
-from .data.universe import build_universe
+from .data.universe import build_universe, enrich_main_flows, enrich_stage_inputs
+from .errors import QuantPickerError
 from .llm.router import LLMRouter
 from .macro.calibration import calibrate
 from .macro.indicators import collect_macro_snapshot
 from .schemas import (
+    FinalJudgment,
     FinalReportSchema,
     MacroSnapshot,
     PortfolioAction,
     PortfolioAllocation,
     StageId,
+    Zone,
 )
 from .screener.stage1_quant import stage1_quant_filter
 from .screener.stage2_macro import stage2_macro_filter
@@ -132,7 +136,7 @@ class QuantPickerPipeline:
         * ``weight`` —— 不剔除，只用策略给的权重覆盖组合权重；
         * ``off`` —— 不启用。
 
-        ``regime_state`` 为空时自动检测（确定性计算，失败回退 DEFENSIVE）。
+        ``regime_state`` 为空时自动调用 ``detect_regime()`` 探测；任一信号缺失直接报错中止。
         """
         market = market or self.settings.market
         notes: List[str] = []
@@ -161,13 +165,7 @@ class QuantPickerPipeline:
                 regime_state=regime,
             )
         if self.universe is None or self.universe.empty:
-            return {
-                "codes": [],
-                "notes": ["股票池不可得（数据源失败）"],
-                "stage1": [],
-                "stage2": [],
-                "stage3": [],
-            }
+            raise QuantPickerError("股票池不可得：全市场快照数据源失败")
 
         self.stage1, s1_notes = stage1_quant_filter(
             self.universe, self.spec, regime_state=regime
@@ -202,6 +200,40 @@ class QuantPickerPipeline:
             self.histories = self.histories_override
         else:
             self.histories = self._load_histories(self.stage2["code"].tolist())
+
+        # 主力资金流移至 Stage 3：复用已拉取的日线历史就地计算，避免对 200+ 候选全量拉取
+        if self.histories_override is None and self.fundamentals_override is None:
+            need_flow = (
+                "main_outflow_5d_ratio" not in self.stage2.columns
+                or self.stage2["main_outflow_5d_ratio"].isna().all()
+            )
+            if need_flow and not self.stage2.empty:
+                flow_updates = enrich_main_flows(
+                    self.stage2["code"].tolist(),
+                    histories=self.histories,
+                    registry=self.registry,
+                )
+                if flow_updates:
+                    self.stage2 = self.stage2.copy()
+                    mapped_ratio = self.stage2["code"].map(
+                        lambda c: flow_updates.get(str(c), {}).get("main_outflow_5d_ratio")
+                    )
+                    if "main_outflow_5d_ratio" in self.stage2.columns:
+                        self.stage2["main_outflow_5d_ratio"] = self.stage2["main_outflow_5d_ratio"].where(
+                            self.stage2["main_outflow_5d_ratio"].notna(), mapped_ratio
+                        )
+                    else:
+                        self.stage2["main_outflow_5d_ratio"] = mapped_ratio
+                    mapped_src = self.stage2["code"].map(
+                        lambda c: flow_updates.get(str(c), {}).get("main_outflow_source")
+                    )
+                    if "main_outflow_source" in self.stage2.columns:
+                        self.stage2["main_outflow_source"] = self.stage2["main_outflow_source"].where(
+                            self.stage2["main_outflow_source"].notna(), mapped_src
+                        )
+                    else:
+                        self.stage2["main_outflow_source"] = mapped_src
+
         flows = {
             str(row["code"]): row.get("main_outflow_5d_ratio")
             for _, row in self.stage2.iterrows()
@@ -220,6 +252,31 @@ class QuantPickerPipeline:
             )
 
         codes = self.stage3["code"].tolist() if self.stage3 is not None else []
+        # 产业阶段/员工人数移至 Stage 3 之后：只对 Top ~10 候选补全，省去约 95% 高成本财报与员工接口调用
+        if (
+            codes
+            and self.fundamentals_override is None
+            and (
+                "stage_report_period" not in self.stage3.columns
+                or self.stage3["stage_report_period"].isna().all()
+            )
+        ):
+            stage_extra = enrich_stage_inputs(codes, registry=self.registry)
+            if stage_extra:
+                self.stage3 = self.stage3.copy()
+                all_stage_keys = sorted(
+                    {k for item in stage_extra.values() for k in item.keys()}
+                )
+                for key in all_stage_keys:
+                    mapped = self.stage3["code"].map(
+                        lambda c, _k=key: stage_extra.get(str(c), {}).get(_k)
+                    )
+                    if key in self.stage3.columns:
+                        self.stage3[key] = self.stage3[key].where(
+                            self.stage3[key].notna(), mapped
+                        )
+                    else:
+                        self.stage3[key] = mapped
         for _, row in self.stage3.iterrows():
             code = str(row["code"])
             self.stock_meta[code] = {
@@ -299,29 +356,20 @@ class QuantPickerPipeline:
         优先级：
         1. 显式传入（人工指定 / 入口边界探测结果）；
         2. 管道已缓存的状态；
-        3. ``settings.auto_detect_regime`` 打开时做一次确定性探测（带超时）；
-        4. 否则回退 **DEFENSIVE**（最保守，不猜进攻）。
-
-        设计要点：regime 探测要拉指数与债券行情，**属于网络 I/O**，
-        因此不放进筛选热路径——由 MCP 工具 / Web 入口在边界上显式探测并注入。
+        3. 调用 ``analysis.regime.detect_regime()`` 确定性探测；任一信号缺失直接抛
+           ``QuantPickerError``，绝不静默降级为 DEFENSIVE。
         """
         if regime_state:
             self.regime_state = str(regime_state)
             return self.regime_state
         if self.regime_state:
             return self.regime_state
-        if not getattr(self.settings, "auto_detect_regime", False):
-            self.regime_state = "DEFENSIVE"
-            return self.regime_state
-        try:
-            from .analysis.regime import detect_regime
 
-            snapshot = detect_regime()
-            self.regime_snapshot = snapshot
-            self.regime_state = snapshot.result.state
-        except Exception as exc:  # noqa: BLE001
-            log.warning("regime 检测失败，回退 DEFENSIVE: %s", exc)
-            self.regime_state = "DEFENSIVE"
+        from .analysis.regime import detect_regime
+
+        snapshot = detect_regime()
+        self.regime_snapshot = snapshot
+        self.regime_state = snapshot.result.state
         return self.regime_state
 
     def _turnover_pct_map(self) -> Dict[str, float]:
@@ -361,13 +409,8 @@ class QuantPickerPipeline:
     ) -> Dict[str, Any]:
         """跑用户策略，把它最终想买什么接进选股结果。
 
-        策略按自己的 ``set_universe`` 声明股票池，所以这里取
-        **策略持仓 ∩ Stage3 候选池**：
-
-        * ``filter`` —— 策略不持有的票不进入 Top N；
-        * ``weight`` —— 不剔除，权重优先用策略给的。
-
-        策略失败**不中断选股**，只在备注里说明并退回原逻辑。
+        用户明确启用策略把关时，策略编译或执行失败将直接抛 ``QuantPickerError`` 中止运行，
+        避免跳过把关造成静默语义改变。
         """
         from .app import runtime as app_runtime
 
@@ -378,11 +421,9 @@ class QuantPickerPipeline:
         try:
             universe = app_runtime.strategy_universe(code)
         except Exception as exc:  # noqa: BLE001
-            message = f"用户策略「{name or '未命名'}」编译失败，已跳过策略把关：{exc}"
-            stage4["notes"].append(message)
-            notes.append(message)
-            stage4["enabled"] = False
-            return stage4
+            raise QuantPickerError(
+                f"用户策略「{name or '未命名'}」编译失败：{exc}"
+            ) from exc
 
         stage4["universe"] = universe
 
@@ -396,18 +437,25 @@ class QuantPickerPipeline:
             try:
                 self.histories.update(self._load_histories(missing))
             except Exception as exc:  # noqa: BLE001
-                message = f"用户策略所需行情补拉失败（{len(missing)} 只）：{exc}"
-                stage4["notes"].append(message)
-                notes.append(message)
+                raise QuantPickerError(
+                    f"用户策略「{name or '未命名'}」所需行情补拉失败（{len(missing)} 只）：{exc}"
+                ) from exc
+            still_missing = [
+                symbol
+                for symbol in missing
+                if not app_runtime.has_history(self.histories, symbol)
+            ]
+            if still_missing:
+                raise QuantPickerError(
+                    f"用户策略「{name or '未命名'}」缺少行情数据，无法执行把关：{', '.join(still_missing[:8])}"
+                )
 
         try:
             evaluated = app_runtime.evaluate_strategy_signals(code, self.histories)
         except Exception as exc:  # noqa: BLE001
-            message = f"用户策略「{name or '未命名'}」执行失败，已跳过策略把关：{exc}"
-            stage4["notes"].append(message)
-            notes.append(message)
-            stage4["enabled"] = False
-            return stage4
+            raise QuantPickerError(
+                f"用户策略「{name or '未命名'}」执行失败：{exc}"
+            ) from exc
 
         signals = evaluated.get("signals") or {}
         stage4["signals"] = {
@@ -531,44 +579,6 @@ class QuantPickerPipeline:
                 proc.returncode,
                 (proc.stderr or "")[:200],
             )
-        # 批量结果里缺的代码，退回逐股磁盘缓存（1 天内有效）：
-        # 子进程中途失败时，已有的逐股缓存仍然是有效行情，
-        # 不该因为一次网络抖动就整批丢掉。
-        missing = [c for c in codes if c not in histories]
-        if missing:
-            cached = self._load_cached_histories(missing)
-            if cached:
-                log.info("从逐股缓存补齐 %d 只历史行情", len(cached))
-                histories.update(cached)
-        if not histories:
-            log.warning("历史行情子进程未返回数据，回退到进程内抓取")
-            histories = self._load_histories_inline(codes)
-        return histories
-
-    def _load_cached_histories(self, codes: List[str]) -> Dict[str, Any]:
-        """从逐股磁盘缓存补齐历史行情（1 天内有效）。"""
-        out: Dict[str, Any] = {}
-        for code in codes:
-            try:
-                df = self.registry.get_cached_history(code)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("历史行情缓存读取失败 %s: %s", code, exc)
-                df = None
-            if df is not None and not getattr(df, "empty", True):
-                out[code] = df
-        return out
-
-    def _load_histories_inline(self, codes: List[str]) -> Dict[str, Any]:
-        """进程内兜底抓取（子进程不可用时）。"""
-        histories: Dict[str, Any] = {}
-        for code in codes:
-            try:
-                df = self.registry.get_history(code)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("历史行情获取失败 %s: %s", code, exc)
-                df = None
-            if df is not None and not getattr(df, "empty", True):
-                histories[code] = df
         return histories
 
     # ===============================================================
@@ -641,12 +651,14 @@ class QuantPickerPipeline:
         return result
 
     async def deep_dive(
-        self, stock_code: str, stage_context: int, include_detail: bool = False
+        self,
+        stock_code: str,
+        stage_context: Optional[int] = None,
+        include_detail: bool = True,
+        regime_state: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """德尔菲重研 + 宏观校准，返回 FinalReportSchema。
-
-        include_detail=True 时额外带上 research/votes 明细（单股详情用）。
-        """
+        """统一德尔菲重研：15 研究 + 攻防席位投票 + 区间合成 + 宏观校准 + 置信度折减。"""
+        regime = self.resolve_regime_state(regime_state)
         fundamentals = self._fundamentals_for(stock_code)
         meta = self.stock_meta.get(stock_code, {})
         merged = _merge_known(meta, fundamentals)
@@ -656,42 +668,53 @@ class QuantPickerPipeline:
         except (TypeError, ValueError):
             price = None
 
-        result = await self.delphi.run(
-            ticker=stock_code,
-            stage_context=stage_context,
-            fundamentals=merged,
-            price=price,
-            market=self.settings.market,
-        )
-
-        report = FinalReportSchema(
-            ticker=stock_code,
-            final_judgment=result.judgment.value,
-            final_confidence=round(float(result.confidence), 4),
-            buy_zone=result.buy_zone,
-            sell_zone=result.sell_zone,
-            stop_loss=float(result.stop_loss),
-            macro_warnings=list(result.warnings),
-            stage_id=int(result.stage_id),
-            portfolio_action=PortfolioAction.NEW,
-        )
-
         self.macro = self.macro or self.macro_override or collect_macro_snapshot(
             self.settings, self.registry, industry=merged.get("industry")
         )
+
+        result = await self.delphi.run(
+            ticker=stock_code,
+            stage_context=stage_context,
+            regime_state=regime,
+            fundamentals=merged,
+            price=price,
+            market=self.settings.market,
+            history=self.histories.get(stock_code),
+            macro=self.macro,
+        )
+
+        bz = Zone(**result["buy_zone"]) if result.get("buy_zone") else None
+        sz = Zone(**result["sell_zone"]) if result.get("sell_zone") else None
+        stop_loss = float(result["stop_loss"]) if result.get("stop_loss") is not None else None
+        direction = str(result.get("direction") or "watch")
+
+        report = FinalReportSchema(
+            ticker=stock_code,
+            final_judgment=FinalJudgment(direction),
+            final_confidence=round(float(result.get("confidence") or 0.0), 4),
+            buy_zone=bz,
+            sell_zone=sz,
+            stop_loss=stop_loss,
+            macro_warnings=list(result.get("warnings") or []),
+            stage_id=int(stage_context) if stage_context is not None else None,
+            portfolio_action=PortfolioAction.NEW,
+        )
+
         outcome = calibrate(
             report,
             self.macro,
             self.spec,
-            base_zones=(result.buy_zone, result.sell_zone, float(result.stop_loss)),
+            base_zones=(bz, sz, stop_loss),
         )
         payload = outcome.report.model_dump(mode="json")
+        payload["direction"] = direction
+        payload["regime_state"] = regime
         payload["delphi"] = {
-            "rounds": result.rounds,
-            "consensus_score": round(result.consensus_score, 4),
-            "source": result.source,
-            "research_count": len(result.research_outputs),
-            "vote_count": len(result.votes),
+            "rounds": int(result.get("rounds_count") or len((result.get("synthesis") or {}).get("rounds") or [])),
+            "consensus_score": round(float(result.get("consensus_score") or 0.0), 4),
+            "source": "seats",
+            "research_count": len(result.get("research") or []),
+            "vote_count": len(result.get("votes") or []),
         }
         payload["calibration"] = {
             "applied": outcome.applied,
@@ -765,45 +788,20 @@ class QuantPickerPipeline:
                 f"数据完整度 {quality['completeness']:.0%}，置信度按 ×{factor:.2f} 折减"
                 f"（{base_confidence:.2f} -> {final_confidence:.2f}）"
             )
+
+        payload["seat_outputs"] = result.get("seat_outputs") or {}
+        payload["opinions"] = result.get("opinions") or []
+        payload["synthesis"] = result.get("synthesis") or {}
+        payload["chanlun_structure"] = result.get("chanlun_structure") or {}
+        payload["risk_budget"] = result.get("risk_budget") or {}
+        payload["hedge_plan"] = result.get("hedge_plan") or {}
+        payload["routing"] = result.get("routing") or {}
         if include_detail:
-            payload["research"] = [r.model_dump(mode="json") for r in result.research_outputs]
-            payload["votes"] = [v.model_dump(mode="json") for v in result.votes]
-        return payload
-
-    async def deep_dive_seats(
-        self,
-        stock_code: str,
-        stage_context: int,
-        regime_state: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """攻防自适应重研：15 研究 + 按 routing 的席位 + 跨包合成 + 风险预算 + 对冲。
-
-        与 ``deep_dive``（防守型区间估值）并存，互不影响：
-        前者产出「区间 + 判断」，本方法产出「席位方向 + 合成 + 仓位约束」。
-        """
-        regime = self.resolve_regime_state(regime_state)
-        fundamentals = self._fundamentals_for(stock_code)
-        meta = self.stock_meta.get(stock_code, {})
-        merged = _merge_known(meta, fundamentals)
-        price = merged.get("price")
-        try:
-            price = float(price) if price is not None else None
-        except (TypeError, ValueError):
-            price = None
-
-        result = await self.delphi.run_seats(
-            ticker=stock_code,
-            stage_context=stage_context,
-            regime_state=regime,
-            fundamentals=merged,
-            price=price,
-            market=self.settings.market,
-        )
-        result["name"] = merged.get("name")
-        result["stage_id"] = int(stage_context)
+            payload["research"] = result.get("research") or []
+            payload["votes"] = result.get("votes") or []
         if self.regime_snapshot is not None:
             snapshot = self.regime_snapshot
-            result["regime_detail"] = {
+            payload["regime_detail"] = {
                 "state": snapshot.result.state,
                 "raw_state": snapshot.raw_state,
                 "veto_triggered": snapshot.result.veto_triggered,
@@ -811,7 +809,10 @@ class QuantPickerPipeline:
                 "votes": [v.model_dump(mode="json") for v in snapshot.result.votes],
                 "missing": snapshot.missing,
             }
-        return result
+        return payload
+
+    # 兼容仍调用 deep_dive_seats 的接口
+    deep_dive_seats = deep_dive
 
     def _proxy_fields(self, stock_code: str = "") -> Dict[str, str]:
         """该股票实际生效的代理口径字段。
@@ -862,17 +863,40 @@ class QuantPickerPipeline:
     # 组合配置
     # ===============================================================
     def allocate(self, reports: List[Dict[str, Any]]) -> List[PortfolioAllocation]:
-        """风险平价配置：权重 ∝ 1/波动率，贡献度归一化。"""
+        """风险平价配置：权重 ∝ 1/波动率，贡献度归一化。
+
+        缺失个体波动率时用本批有效日波动率的中位数填补（同量纲）；
+        若全批皆无有效波动率则等权配置（expected_volatility=0.0），绝不硬编码 0.25。
+        """
         if not reports:
             return []
-        vols: List[float] = []
+        raw_vols: List[Optional[float]] = []
         for rep in reports:
             vol = rep.get("expected_volatility") or self.stock_meta.get(rep["ticker"], {}).get(
                 "garch_vol_forecast"
             )
             if vol is None or (isinstance(vol, float) and math.isnan(vol)) or vol <= 0:
-                vol = 0.25
-            vols.append(float(vol))
+                raw_vols.append(None)
+            else:
+                raw_vols.append(float(vol))
+
+        valid_vols = [v for v in raw_vols if v is not None]
+        if not valid_vols:
+            n = len(reports)
+            w = round(1.0 / n, 4)
+            contrib = round(1.0 / n, 4)
+            return [
+                PortfolioAllocation(
+                    ticker=rep["ticker"],
+                    weight=w,
+                    expected_volatility=0.0,
+                    risk_parity_contribution=contrib,
+                )
+                for rep in reports
+            ]
+
+        median_vol = float(statistics.median(valid_vols))
+        vols = [v if v is not None else median_vol for v in raw_vols]
 
         inv = [1.0 / v for v in vols]
         total = sum(inv)

@@ -112,9 +112,6 @@ def _macro() -> MacroSnapshot:
         gpr_index=100.0,
         gpr_percentile=40.0,
         eu_spread_bp=80.0,
-        pizzint_level=0,
-        pizzint_jumped=False,
-        huaqiangbei_divergence=False,
         industry="",
         missing=[],
     )
@@ -122,6 +119,7 @@ def _macro() -> MacroSnapshot:
 
 def _pipeline() -> QuantPickerPipeline:
     pipeline = QuantPickerPipeline()
+    pipeline.regime_state = "DEFENSIVE"
     pipeline.universe = _universe()
     pipeline.histories_override = _histories()
     pipeline.macro_override = _macro()
@@ -169,18 +167,16 @@ def test_user_strategy_weight_mode_keeps_all_codes():
     assert len(stage4["weights"]) == 3
 
 
-def test_broken_user_strategy_does_not_break_screening():
-    screen = _pipeline().screen(
-        enrich_limit=50,
-        user_strategy_code="def initialize(context):\n    open('/etc/passwd').read()\n",
-        user_strategy_mode="filter",
-        user_strategy_name="坏策略",
-    )
-    stage4 = screen["stage4"]
-    # 沙箱拦住危险代码 -> 回退到原逻辑，候选不丢
-    assert stage4["enabled"] is False
-    assert list(screen["codes"]) == SURVIVORS
-    assert any("用户策略" in note for note in screen["notes"])
+def test_broken_user_strategy_aborts_screening():
+    from quant_picker.errors import QuantPickerError
+
+    with pytest.raises(QuantPickerError, match="用户策略"):
+        _pipeline().screen(
+            enrich_limit=50,
+            user_strategy_code="def initialize(context):\n    open('/etc/passwd').read()\n",
+            user_strategy_mode="filter",
+            user_strategy_name="坏策略",
+        )
 
 
 def test_strategy_signal_evaluation_reports_weights():

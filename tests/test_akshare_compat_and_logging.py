@@ -160,9 +160,25 @@ def test_individual_fund_flow_uses_new_and_legacy_interfaces(monkeypatch):
     monkeypatch.delattr(ak, "stock_fund_flow_individual_hist_em", raising=False)
     monkeypatch.setattr(ak, "stock_individual_fund_flow", legacy_flow, raising=False)
 
-    ratio = universe._main_net_outflow_5d("000001")
-    assert ratio == pytest.approx(0.05)
+    df2 = compat.fetch_individual_fund_flow("000001", market="sz")
+    assert len(df2) == 1
     assert seen[-1] == ("legacy", "000001", "sz")
+
+    hist = pd.DataFrame(
+        {
+            "close": [10.0, 9.9, 9.8, 9.7, 9.6, 9.5],
+            "amount": [1e7, 1e7, 1e7, 1e7, 1e7, 1e7],
+        }
+    )
+
+    class _Reg:
+        @staticmethod
+        def get_main_flow_detail(code, history=None):
+            assert history is hist
+            return {"outflow_ratio": 0.04, "source": "proxy:volume_direction"}
+
+    flows = universe.enrich_main_flows(["000001"], histories={"000001": hist}, registry=_Reg())
+    assert flows["000001"]["main_outflow_5d_ratio"] == pytest.approx(0.04)
 
 
 def test_zh_index_daily_preserves_index_prefix_and_falls_back_to_tx(monkeypatch):

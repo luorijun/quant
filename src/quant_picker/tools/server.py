@@ -55,26 +55,18 @@ def get_pipeline() -> QuantPickerPipeline:
 
 
 def _detect_regime_bounded() -> str:
-    """在**入口边界**做一次确定性 regime 探测（带超时，失败回退 DEFENSIVE）。
+    """在**入口边界**做一次确定性 regime 探测，任一信号缺失直接抛异常中止。"""
+    from ..analysis.regime import detect_regime
 
-    探测要拉指数与债券行情，属于网络 I/O；放在工具边界而不是筛选热路径，
-    既让筛选保持离线可测，又让状态判定保持确定性。
-    """
-    try:
-        from ..analysis.regime import detect_regime
-
-        snapshot = detect_regime()
-        log.info(
-            "[regime] 状态=%s 原始=%s 否决=%s 票=%s",
-            snapshot.result.state,
-            snapshot.raw_state,
-            snapshot.result.veto_triggered,
-            [v.model_dump() for v in snapshot.result.votes],
-        )
-        return snapshot.result.state
-    except Exception as exc:  # noqa: BLE001
-        log.warning("regime 探测失败，回退 DEFENSIVE: %s", exc)
-        return "DEFENSIVE"
+    snapshot = detect_regime()
+    log.info(
+        "[regime] 状态=%s 原始=%s 否决=%s 票=%s",
+        snapshot.result.state,
+        snapshot.raw_state,
+        snapshot.result.veto_triggered,
+        [v.model_dump() for v in snapshot.result.votes],
+    )
+    return snapshot.result.state
 
 
 # ==========================================
@@ -84,13 +76,7 @@ def quant_screener(market: str = "cn", regime_state: Optional[str] = None) -> Li
     """按攻防火控状态执行第一至三层漏斗，返回 Top 10 股票代码。
 
     ``regime_state`` ∈ {OFFENSIVE, CAUTIOUS_OFFENSIVE, CAUTIOUS_DEFENSIVE, DEFENSIVE}。
-    不传时在入口边界做一次确定性探测（失败回退 DEFENSIVE）。
-
-    * OFFENSIVE / CAUTIOUS_OFFENSIVE：进攻阈值（放宽风险类阈值、放短均线）；
-    * CAUTIOUS_DEFENSIVE / DEFENSIVE：防守阈值（收紧风险类阈值、放长均线）。
-
-    返回值仍是股票代码列表；每只票的 attack_score / 催化剂 / 止损参考见
-    ``run_delphi_analyze`` 的席位输出。
+    不传时在入口边界做一次确定性探测（缺失或探测失败直接报错）。
     """
     pipeline = get_pipeline()
     state = regime_state or _detect_regime_bounded()
@@ -107,22 +93,13 @@ def classify_stage(stock_code: str) -> Dict[str, Any]:
 
 def run_delphi_analyze(
     stock_code: str,
-    stage_context: int,
+    stage_context: Optional[int],
     regime_state: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """德尔菲重研。
-
-    * 传入 ``regime_state``：走攻防链路 —— 15 研究 + 6 席位（按 routing）
-      + 跨包合成 + 风险预算 + 对冲方案，返回 ``seat_outputs`` / ``synthesis`` /
-      ``risk_budget`` / ``hedge_plan``；
-    * 不传：走原有防守链路，返回基础买卖区间（已含宏观校准）。
-    """
+    """德尔菲重研（统一攻防席位链路）：15 研究 + 席位投票 + 买卖区间中位数 + 宏观校准 + 风险预算/对冲。"""
     pipeline = get_pipeline()
-    if regime_state:
-        return asyncio.run(
-            pipeline.deep_dive_seats(stock_code, stage_context, regime_state)
-        )
-    return asyncio.run(pipeline.deep_dive(stock_code, stage_context))
+    state = regime_state or pipeline.regime_state or _detect_regime_bounded()
+    return asyncio.run(pipeline.deep_dive(stock_code, stage_context, regime_state=state))
 
 
 # ==========================================

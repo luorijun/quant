@@ -27,6 +27,7 @@ import yaml
 
 from ..config import PROJECT_ROOT, REGIME_CONFIG_PATH, cache_dir
 from ..contracts.schemas import RegimeResult, RegimeSignal
+from ..errors import QuantPickerError
 
 log = logging.getLogger(__name__)
 
@@ -597,6 +598,12 @@ class RegimeDetector:
                 if value is not None:
                     diagnostics[name] = float(value)
 
+        if len(votes) < 3 or missing:
+            raise QuantPickerError(
+                f"市场状态探测失败：三票不完整（有效 {len(votes)}/3，缺失：{', '.join(missing) or '未知'}）",
+                {"missing": missing, "valid_votes": [v.signal_type for v in votes]},
+            )
+
         index_1d_return = self._index_1d_return()
         raw_state, veto = self._raw_state(votes, index_1d_return)
         state, pending = self._apply_hysteresis(raw_state, veto, today)
@@ -667,13 +674,9 @@ def current_state(
     config: Optional[Dict[str, Any]] = None,
     config_path: Optional[Path] = None,
 ) -> str:
-    """只要状态字符串（失败时回退到最保守的 DEFENSIVE，不猜进攻）。"""
-    try:
-        snapshot = detect_regime(config=config, config_path=config_path)
-        return snapshot.result.state
-    except Exception as exc:  # noqa: BLE001
-        log.warning("regime 检测失败，回退 DEFENSIVE: %s", exc)
-        return "DEFENSIVE"
+    """只要状态字符串（三票不全或探测失败时直接抛错）。"""
+    snapshot = detect_regime(config=config, config_path=config_path)
+    return snapshot.result.state
 
 
 __all__ = [

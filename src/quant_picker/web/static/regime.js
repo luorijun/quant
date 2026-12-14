@@ -151,10 +151,11 @@
       host.classList.add('is-hidden');
       return;
     }
-    var state = data.state || 'DEFENSIVE';
-    var label = STATE_LABEL[state] || state;
-    var note = data.available === false
-      ? '状态探测不可得，已回退全守'
+    var unavailable = data.available === false || !data.state;
+    var state = unavailable ? 'UNAVAILABLE' : data.state;
+    var label = unavailable ? '市场状态不可得' : (STATE_LABEL[state] || state);
+    var note = unavailable
+      ? (data.error || '指数或宏观信号缺失，无法探测市场状态')
       : (data.veto_triggered ? '波动率否决升级生效'
         : (data.hysteresis_pending ? '新状态待确认（2 日滞回）' : '三票多数 + 2 日滞回'));
 
@@ -162,7 +163,7 @@
     host.innerHTML =
       '<div class="ds-regime-cell ds-regime-main">' +
         '<span class="ds-cell-label">市场状态</span>' +
-        '<span class="ds-regime-state ' + stateClass(state) + '">' +
+        '<span class="ds-regime-state ' + (unavailable ? '' : stateClass(state)) + '">' +
           '<span class="ds-regime-dot"></span>' + esc(label) +
         '</span>' +
         '<span class="ds-regime-meta">' + esc(state) + ' · ' + esc(note) +
@@ -189,12 +190,12 @@
   function renderRailBadge(data) {
     var badge = document.getElementById('rail-regime');
     if (!badge) return;
-    if (!data) {
+    if (!data || data.available === false || !data.state) {
       badge.textContent = '状态不可得';
-      badge.className = 'ds-badge';
+      badge.className = 'ds-badge warn';
       return;
     }
-    var state = data.state || 'DEFENSIVE';
+    var state = data.state;
     badge.textContent = (STATE_LABEL[state] || state) + ' · ' + state;
     badge.className = 'ds-badge mono ' + badgeClass(state);
   }

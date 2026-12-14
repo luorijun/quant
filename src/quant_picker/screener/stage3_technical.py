@@ -155,11 +155,7 @@ def stage3_technical_filter(
 
         last_close = float(close.dropna().iloc[-1])
         ma = _moving_average(close, ma_window, min_points=60)
-        if ma is None:
-            ma = _moving_average(close, ma_window, min_points=30)
-            ma_note = "MA 数据不足，用近似值"
-        else:
-            ma_note = ""
+        ma_note = f"历史不足60日，跳过MA{ma_window}均线规则" if ma is None else ""
 
         # 规则 1: 均线关系（攻/防两套）
         #   防守态：必须站上 MA（跌破即出局），且距 MA 太远也不追高；

@@ -1,14 +1,10 @@
 """多源数据 Provider 注册表。
 
 规约：infrastructure_config.data_pipeline_priority
-    realtime_price_cn: ["AlphaFeed", "TickFlow", "akshare"]
-    history_price_cn:  ["Baostock", "Tushare Pro"]
+    realtime_price_cn: ["Hengsheng", "akshare"]
+    history_price_cn:  ["akshare", "Baostock", "Hengsheng", "Tushare Pro"]
     financials_cn:     ["Tushare Pro", "akshare"]
-    global_macro:      ["fred", "tradingview"]
-
-AlphaFeed / TickFlow / tradingview 属于专有或需自建适配器的通道：
-这里保留为优先槽位，若未安装对应 python 包则自动跳过并回落到下一档，
-不会让整条流水线因为缺一个专有数据源而失败。
+    global_macro:      ["fred"]
 """
 
 from __future__ import annotations
@@ -248,10 +244,6 @@ class Provider:
         """自由现金流明细（元）。"""
         return None
 
-    def fetch_pizzint(self) -> Optional[Dict[str, Any]]:  # pragma: no cover
-        """DOUGHCON 哨兵明细（GPR 跳升代理）。"""
-        return None
-
     def fetch_macro(self, indicator: str) -> Optional[float]:  # pragma: no cover
         return None
 
@@ -312,54 +304,8 @@ class HengshengHistoryProvider(Provider):
         return bars_to_dataframe(payload)
 
 
-class AlphaFeedProvider(Provider):
-    """专有实时行情通道。未安装 alfafeed 适配器时自动跳过。"""
-
-    name = "AlphaFeed"
-    kind = "realtime"
-
-    def is_available(self) -> bool:
-        try:
-            import alfafeed  # noqa: F401,PLC0415
-
-            return True
-        except Exception:
-            return False
-
-    def fetch_realtime(self, code: str) -> Optional[RealtimeQuote]:
-        import alfafeed  # noqa: PLC0415
-
-        price = _safe_float(alfafeed.get_price(code))
-        if price is None:
-            return None
-        return RealtimeQuote(code=code, price=price, source=self.name)
-
-
-class TickFlowProvider(Provider):
-    """专有实时行情通道。未安装 tickflow 适配器时自动跳过。"""
-
-    name = "TickFlow"
-    kind = "realtime"
-
-    def is_available(self) -> bool:
-        try:
-            import tickflow  # noqa: F401,PLC0415
-
-            return True
-        except Exception:
-            return False
-
-    def fetch_realtime(self, code: str) -> Optional[RealtimeQuote]:
-        import tickflow  # noqa: PLC0415
-
-        price = _safe_float(tickflow.get_price(code))
-        if price is None:
-            return None
-        return RealtimeQuote(code=code, price=price, source=self.name)
-
-
 class AkshareRealtimeProvider(Provider):
-    """akshare 实时行情。优先单只盘口，失败则回落到全市场快照。"""
+    """akshare 实时行情。单只盘口优先，失败则回落到近 30 日收盘价。"""
 
     name = "akshare"
     kind = "realtime"
@@ -387,19 +333,7 @@ class AkshareRealtimeProvider(Provider):
         except Exception as exc:  # noqa: BLE001
             log.debug("akshare stock_bid_ask_em 失败(%s): %s", code, exc)
 
-        # 2) 全市场快照（较重，但覆盖全）
-        try:
-            spot = ak.stock_zh_a_spot_em()
-            hit = spot[spot["代码"] == code]
-            if not hit.empty:
-                price = _safe_float(hit["最新价"].iloc[0])
-                if price:
-                    return RealtimeQuote(code=code, price=price, source=f"{self.name}:spot_em")
-        except Exception as exc:  # noqa: BLE001
-            log.debug("akshare stock_zh_a_spot_em 失败(%s): %s", code, exc)
-
-        # 3) 兜底：近 30 日日线最后一根收盘价（快照接口不可达时的降级）
-        #    来源标签明确标注为 hist_last，便于识别这不是真正的实时价
+        # 2) 兜底：近 30 日日线最后一根收盘价（盘口接口不可达时使用）
         try:
             from quant_picker.data._akshare_compat import fetch_latest_close_price  # noqa: PLC0415
 
@@ -720,11 +654,18 @@ class AkshareFundamentalsProvider(Provider):
             return {}
         return {"industry": str(industry).strip()}
 
-    def fetch_fundamentals(self, code: str) -> Optional[Dict[str, Any]]:
+    def fetch_fundamentals(
+        self,
+        code: str,
+        skip_valuation: bool = False,
+        skip_industry: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         out: Dict[str, Any] = {"code": code}
-        out.update(self._fetch_valuation(code))
+        if not skip_valuation:
+            out.update(self._fetch_valuation(code))
         out.update(self._fetch_financials(code))
-        out.update(self._fetch_industry(code))
+        if not skip_industry:
+            out.update(self._fetch_industry(code))
         return out
 
 
@@ -916,11 +857,6 @@ class PublicMacroProvider(Provider):
             return get_eu_spread_bp()
         return None
 
-    def fetch_pizzint(self) -> Optional[Dict[str, Any]]:
-        from .macro_public import get_pizzint
-
-        return get_pizzint()
-
 
 class TushareSnapshotProvider(Provider):
     """Tushare Pro 全市场快照：一次 daily_basic(trade_date) 调用取回全市场 PE/市值/股息率。
@@ -1075,27 +1011,6 @@ class FredMacroProvider(Provider):
         return to_decimal(indicator, raw)
 
 
-class TradingViewMacroProvider(Provider):
-    """tradingview 通道占位。需自建适配器，未适配时跳过。"""
-
-    name = "tradingview"
-    kind = "macro"
-
-    def is_available(self) -> bool:
-        try:
-            import tradingview  # noqa: F401,PLC0415
-
-            return True
-        except Exception:
-            return False
-
-    def fetch_macro(self, indicator: str) -> Optional[float]:
-        import tradingview  # noqa: PLC0415
-
-        value = tradingview.get_indicator(indicator)
-        return _safe_float(value)
-
-
 # ==========================================
 # 注册表
 # ==========================================
@@ -1192,7 +1107,7 @@ def sanitize_proxy_env() -> bool:
 class ProviderRegistry:
     """按优先级排列的 provider 链，失败自动降级。"""
 
-    REALTIME_ORDER = ["Hengsheng", "AlphaFeed", "TickFlow", "akshare"]
+    REALTIME_ORDER = ["Hengsheng", "akshare"]
     # 历史行情的取数顺序（按"便宜且稳"排，实测耗时写在括号里）：
     #   akshare  —— 纯 HTTP，0.7 秒一只，不需要任何鉴权租约，最稳，默认首选；
     #   Baostock —— 进程内直连，但对个别代码 login/query 会各卡一次 socket 超时
@@ -1207,7 +1122,7 @@ class ProviderRegistry:
     DIVIDEND_ORDER = ["SinaDividend"]
     CASHFLOW_ORDER = ["SinaCashFlow"]
     PUBLIC_MACRO_ORDER = ["public-macro"]
-    MACRO_ORDER = ["akshare-bond", "fred-api", "fred", "tradingview"]
+    MACRO_ORDER = ["akshare-bond", "fred-api", "fred"]
 
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self.settings = settings or Settings.from_env()
@@ -1217,8 +1132,6 @@ class ProviderRegistry:
             p.name: p
             for p in (
                 HengshengRealtimeProvider(),
-                AlphaFeedProvider(),
-                TickFlowProvider(),
                 AkshareRealtimeProvider(),
             )
         }
@@ -1244,7 +1157,6 @@ class ProviderRegistry:
                 BondMacroProvider(),
                 FredApiMacroProvider(self.settings),
                 FredMacroProvider(self.settings),
-                TradingViewMacroProvider(),
             )
         }
         self._listing: Dict[str, Provider] = {
@@ -1484,7 +1396,13 @@ class ProviderRegistry:
             log.debug("历史行情缓存写入失败 %s: %s", path, exc)
 
     # -- 财务 ---------------------------------------------------------
-    def get_fundamentals(self, code: str, timeout: Optional[int] = None) -> Dict[str, Any]:
+    def get_fundamentals(
+        self,
+        code: str,
+        timeout: Optional[int] = None,
+        skip_valuation: bool = False,
+        skip_industry: bool = False,
+    ) -> Dict[str, Any]:
         timeout = timeout if timeout is not None else self.call_timeout
         merged: Dict[str, Any] = {"code": code}
         for name in self.FUNDAMENTALS_ORDER:
@@ -1492,8 +1410,14 @@ class ProviderRegistry:
             if provider is None or not provider.is_available():
                 continue
             try:
+                if isinstance(provider, AkshareFundamentalsProvider):
+                    fn = lambda p=provider: p.fetch_fundamentals(
+                        code, skip_valuation=skip_valuation, skip_industry=skip_industry
+                    )
+                else:
+                    fn = lambda p=provider: p.fetch_fundamentals(code)
                 data = run_with_timeout(
-                    lambda p=provider: p.fetch_fundamentals(code),
+                    fn,
                     timeout,
                     label=f"fundamentals:{name}:{code}",
                 )
@@ -1779,12 +1703,6 @@ class ProviderRegistry:
 
         return self._public_macro_fetch(get_eu_spread_detail, "macro:eu_spread_detail")
 
-    def get_pizzint(self) -> Optional[Dict[str, Any]]:
-        """DOUGHCON 哨兵（GPR 跳升代理）。取不到返回 None。"""
-        from .macro_public import get_pizzint
-
-        return self._public_macro_fetch(get_pizzint, "macro:pizzint")
-
     # -- 资金流方向代理 --------------------------------------------------
     def get_main_flow_proxy(self, code: str, window: int = 5) -> Optional[float]:
         """成交额方向代理 ∈ [-1, 1]（**非**主力资金流实测）。取不到返回 None。"""
@@ -1852,18 +1770,21 @@ class ProviderRegistry:
             ],
         }
 
-    def get_main_flow_detail(self, code: str, window: int = 5) -> Optional[Dict[str, Any]]:
-        """主力资金流明细：实测通道优先，回落到成交额方向代理。取不到返回 None。"""
+    def get_main_flow_detail(
+        self, code: str, window: int = 5, history: Any = None
+    ) -> Optional[Dict[str, Any]]:
+        """主力资金流明细：实测通道优先，回落到成交额方向代理（复用已有日线）。取不到返回 None。"""
         measured = self.get_main_flow_measured(code, window=window)
         if measured is not None:
             return measured
         from .flow_proxy import get_flow_detail
 
-        try:
-            history = self.get_history(code)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("资金流代理取日线失败 %s: %s", code, exc)
-            return None
+        if history is None:
+            try:
+                history = self.get_history(code)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("资金流代理取日线失败 %s: %s", code, exc)
+                return None
         return get_flow_detail(code, window=window, history=history)
 
     # -- 宏观 ---------------------------------------------------------
@@ -1900,7 +1821,7 @@ class ProviderRegistry:
         """全市场实时快照，30 分钟内复用缓存。
 
         优先级：Tushare daily_basic（全市场 PE/市值，一次调用）
-              -> akshare 东方财富快照 -> akshare 新浪快照 -> 代码名称表（最弱降级）
+              -> akshare 东方财富/腾讯/新浪快照。全失败直接返回 None（不降级裸代码表）。
         """
         now = datetime.now()
         if (
@@ -1913,8 +1834,6 @@ class ProviderRegistry:
         snapshot = self._snapshot_tushare()
         if snapshot is None:
             snapshot = self._snapshot_akshare()
-        if snapshot is None:
-            snapshot = self._snapshot_code_list()
 
         if snapshot is None:
             return None
@@ -1948,23 +1867,6 @@ class ProviderRegistry:
         from quant_picker.data._akshare_compat import fetch_zh_a_spot_snapshot  # noqa: PLC0415
 
         return fetch_zh_a_spot_snapshot()
-
-    def _snapshot_code_list(self):
-        """最弱降级：只拿到全市场代码与名称（无 PE/价格）。
-
-        此时 Stage 1 的动态 PE 阈值与基本面类硬排除会被跳过并记录告警。
-        """
-        try:
-            import akshare as ak
-
-            df = ak.stock_info_a_code_name()
-        except Exception as exc:  # noqa: BLE001
-            log.warning("akshare stock_info_a_code_name 失败: %s", exc)
-            return None
-        if df is None or df.empty:
-            return None
-        log.warning("仅取到全市场代码与名称（%d 只），PE/价格字段缺失", len(df))
-        return df
 
 
 # ==========================================

@@ -519,13 +519,16 @@ select:disabled { opacity: .45; cursor: not-allowed; }
 .badge-primary { color: var(--primary); border-color: var(--primary-line); background: var(--primary-dim); }
 .badge-neutral { color: var(--text-dim); border-color: var(--border-strong); background: rgba(255, 255, 255, .03); }
 
+.judgment-long,
 .judgment-undervalued {
   color: #06121c; background: var(--primary); border-color: var(--primary);
 }
+.judgment-watch,
 .judgment-fairly_valued {
   color: var(--text-soft); background: transparent; border: 1px solid var(--border-strong);
   font-weight: 500;
 }
+.judgment-avoid,
 .judgment-overvalued {
   color: #241703; background: var(--warn); border-color: var(--warn);
 }

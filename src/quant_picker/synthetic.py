@@ -132,19 +132,64 @@ def build_synthetic_histories(
 
 
 class OfflineRouter:
-    """离线占位路由：任何 LLM 调用都直接失败，驱动德尔菲走确定性兜底路径。
+    """离线合成路由：根据研究/席位提示词返回满足契约的本地 JSON 响应。
 
-    用于 --synthetic 冒烟测试：验证「LLM 不可用时系统仍能给出带来源标记的结果」。
+    用于 ``--synthetic`` 端到端离线冒烟测试（不发起真实网络/LLM 请求）。
     """
+
+    _SEAT_EVIDENCE = (
+        "[需求] 合成需求验证",
+        "[供给] 合成供给稳定",
+        "[景气] 合成景气度可控",
+        "[结构] 中枢上方支撑",
+        "[买点] 二买位置靠近支撑",
+        "[证伪] 跌破 16.50 失效",
+        "[财务] ROE 与现金流达标",
+        "[安全边际] 估值处中位数以下",
+        "[质量] 资产负债率可控",
+        "[护城河] 行业地位稳定",
+        "[盈利] 盈利结构稳定",
+        "[现金流] 经营现金流为正",
+        "[风险] 商誉风险受控",
+        "[趋势] 均线多头排列",
+        "[量价] 放量结构健康",
+        "[估值] 相对估值合理",
+        "[分红] 具备现金分红能力",
+        "[宏观] 宏观校准已计入",
+        "[催化] 离线合成催化",
+    )
 
     def __init__(self, settings: Optional[Any] = None, spec: Optional[Dict[str, Any]] = None) -> None:
         self.settings = settings
         self.spec = spec
 
-    def complete_json(self, *args, **kwargs):
-        from .errors import QuantPickerError
+    def complete_json(self, messages=None, *args, **kwargs):
+        system = str((messages or [{}])[0].get("content") or "")
+        if "研究 agent" in system:
+            return {
+                "score": 0.65,
+                "confidence": 0.7,
+                "evidence_list": ["[离线合成] 合成财务与技术样本达标"],
+            }, None
 
-        raise QuantPickerError("离线模式：不发起真实 LLM 调用")
+        return {
+            "dimension_scores": {
+                "fundamental": 4,
+                "industry": 3,
+                "risk": 4,
+                "valuation_tech": 4,
+            },
+            "score_reason": "离线合成席位评审：基本面与估值匹配",
+            "dissent": "",
+            "direction": "watch",
+            "confidence": 0.65,
+            "buy_zone": {"low": 18.0, "high": 20.0},
+            "sell_zone": {"low": 24.0, "high": 26.0},
+            "stop_loss": 16.5,
+            "invalidation": "跌破 16.50 或核心基本面指标走弱即失效",
+            "evidence_list": list(self._SEAT_EVIDENCE),
+            "catalysts": ["离线合成催化"],
+        }, None
 
     def complete_text(self, *args, **kwargs):
         return self.complete_json(*args, **kwargs)

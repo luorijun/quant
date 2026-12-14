@@ -52,7 +52,7 @@ def test_spec_contains_all_modules():
     assert spec["screener_engine"]["stage_1_quant_filter"]["output"] == "Top 200"
     assert spec["core_pipeline"]["step_2_research_and_voting"]["agents"] == (
         "15 Research + 6 Seats (offensive/defensive packs chosen by regime routing) "
-        "+ 6 Auxiliary + Chair"
+        "+ 1 Shared Seat (chanlun)"
     )
 
 
@@ -159,13 +159,11 @@ def test_stage1_respects_top_n():
     assert len(out) <= 7
 
 
-def test_stage1_skips_rules_when_field_missing():
+def test_stage1_fails_fast_when_required_columns_missing():
     spec = load_spec()
     uni = build_synthetic_universe(spec, n=20).drop(columns=["debt_ratio", "goodwill_to_equity"])
-    out, notes = stage1_quant_filter(uni, spec, top_n=50)
-    assert not out.empty
-    assert any("资产负债率数据不可得" in note for note in notes)
-    assert any("商誉数据不可得" in note for note in notes)
+    with pytest.raises(QuantPickerError):
+        stage1_quant_filter(uni, spec, top_n=50)
 
 
 # ==========================================
@@ -298,10 +296,10 @@ def test_stage_classifier_convergence():
     assert result["stage_id"] == 3
 
 
-def test_stage_classifier_fallback_is_low_confidence():
+def test_stage_classifier_unmatched_returns_none():
     result = classify_stage({"revenue": 1000})
-    assert result["stage_id"] == 3
-    assert result["confidence"] <= 0.3
+    assert result["stage_id"] is None
+    assert result["confidence"] == 0.0
 
 
 # ==========================================
@@ -310,7 +308,7 @@ def test_stage_classifier_fallback_is_low_confidence():
 def _report() -> FinalReportSchema:
     return FinalReportSchema(
         ticker="600000",
-        final_judgment=FinalJudgment.UNDERVALUED,
+        final_judgment=FinalJudgment.LONG,
         final_confidence=0.8,
         buy_zone=Zone(low=10.0, high=12.0),
         sell_zone=Zone(low=15.0, high=18.0),
@@ -321,9 +319,9 @@ def _report() -> FinalReportSchema:
 
 
 def test_calibration_never_changes_judgment_direction():
-    macro = MacroSnapshot(us10y=0.06, gpr_percentile=90.0, eu_spread_bp=200.0, pizzint_jumped=True)
+    macro = MacroSnapshot(us10y=0.06, gpr_percentile=90.0, eu_spread_bp=200.0)
     outcome = calibrate(_report(), macro)
-    assert outcome.report.final_judgment == FinalJudgment.UNDERVALUED
+    assert outcome.report.final_judgment == FinalJudgment.LONG
 
 
 def test_calibration_applies_us10y_and_gpr_multipliers():
@@ -426,13 +424,13 @@ def test_confidence_is_discounted_by_missing_data():
     assert final == round(0.85 * factor, 4)
 
 
-def test_confidence_factor_has_floor():
+def test_confidence_factor_no_floor_on_empty_data():
     from quant_picker.analysis.confidence import apply_confidence, assess_data_quality
 
-    quality = assess_data_quality({}, macro_missing=["us10y", "gpr_percentile", "eu_spread_bp", "pizzint_jumped"])
+    quality = assess_data_quality({}, macro_missing=["us10y", "gpr_percentile", "eu_spread_bp"])
     final, factor = apply_confidence(0.9, quality)
-    assert factor >= 0.25
-    assert 0 <= final <= 0.9
+    assert factor == 0.0
+    assert final == 0.0
 
 
 # ==========================================
@@ -471,37 +469,67 @@ class _BrokenRouter:
         raise QuantPickerError("模拟 LLM 不可用")
 
 
-def test_delphi_falls_back_when_llm_unavailable():
+def test_delphi_fails_fast_when_llm_unavailable():
     from quant_picker.analysis.delphi import DelphiEngine
 
     engine = DelphiEngine(router=_BrokenRouter())
-    result = asyncio.run(
+    with pytest.raises(QuantPickerError):
+        asyncio.run(
+            engine.run(
+                ticker="600000",
+                stage_context=3,
+                regime_state="DEFENSIVE",
+                fundamentals={"price": 20.0, "pe_ttm": 10.0, "dividend_yield": 0.05},
+                price=20.0,
+            )
+        )
+
+
+def test_delphi_uses_seat_median_zones_and_tightest_stop():
+    from quant_picker.analysis.delphi import DelphiEngine
+
+    class _SeatRouter:
+        def complete_json(self, messages, tier="research_agents", max_tokens=4096, temperature=0.3, timeout=None):
+            system = messages[0].get("content", "")
+            if "研究 agent" in system:
+                return {"score": 0.7, "confidence": 0.8, "evidence_list": ["[财务] ROE=15%"]}, None
+            zones = {
+                "buffett": ({"low": 18.0, "high": 20.0}, {"low": 26.0, "high": 28.0}, 16.0),
+                "munger": ({"low": 19.0, "high": 21.0}, {"low": 27.0, "high": 29.0}, 17.5),
+                "graham": ({"low": 17.0, "high": 19.0}, {"low": 25.0, "high": 27.0}, 15.0),
+                "chanlun": ({"low": 18.5, "high": 20.5}, {"low": 26.5, "high": 28.5}, 18.0),
+            }
+            for sid, (bz, sz, sl) in zones.items():
+                if f"你是席位 {sid}" in system:
+                    return {
+                        "dimension_scores": {"fundamental": 4, "industry": 4, "risk": 4, "valuation_tech": 4},
+                        "score_reason": "测试席位",
+                        "direction": "long",
+                        "confidence": 0.75,
+                        "buy_zone": bz,
+                        "sell_zone": sz,
+                        "stop_loss": sl,
+                        "invalidation": "跌破止损失效",
+                        "evidence_list": ["[基本面] 稳健", "[风险] 可控", "[估值] 折价", "[证伪] 止损", "[结构] 中枢上方", "[买点] 三买"],
+                    }, None
+            raise AssertionError(system[:80])
+
+    engine = DelphiEngine(router=_SeatRouter())
+    res = asyncio.run(
         engine.run(
             ticker="600000",
             stage_context=3,
-            fundamentals={"price": 20.0, "pe_ttm": 10.0, "dividend_yield": 0.05},
+            regime_state="DEFENSIVE",
+            fundamentals={"price": 20.0, "roe_3yr": 0.15},
             price=20.0,
         )
     )
-    assert result.source == "fallback"
-    assert result.buy_zone.low <= result.buy_zone.high
-    assert result.confidence <= 0.3
-    assert result.judgment == FinalJudgment.UNDERVALUED
-
-
-def test_delphi_uses_consensus_and_median_zones():
-    from quant_picker.analysis.delphi import DelphiEngine
-    from quant_picker.schemas import VoteOutput
-
-    votes = [
-        VoteOutput(voter_id="V01", buy_low=9.0, buy_high=11.0, sell_low=15, sell_high=18, stop_loss=8, judgment=FinalJudgment.UNDERVALUED, confidence=0.8),
-        VoteOutput(voter_id="V02", buy_low=10.0, buy_high=12.0, sell_low=16, sell_high=19, stop_loss=8.5, judgment=FinalJudgment.UNDERVALUED, confidence=0.7),
-        VoteOutput(voter_id="V03", buy_low=9.5, buy_high=11.5, sell_low=15.5, sell_high=18.5, stop_loss=8.2, judgment=FinalJudgment.FAIRLY_VALUED, confidence=0.6),
-    ]
-    consensus = DelphiEngine._consensus(votes)
-    assert 0.0 <= consensus <= 1.0
-    judgment = DelphiEngine._aggregate_judgment(votes)
-    assert judgment == FinalJudgment.UNDERVALUED
+    assert res["direction"] == "long"
+    assert res["buy_zone"] == {"low": 18.25, "high": 20.25}
+    assert res["sell_zone"] == {"low": 26.25, "high": 28.25}
+    assert res["seat_outputs"]["chanlun"]["direction"] == "avoid"
+    assert res["stop_loss"] == 17.5
+    assert len(res["votes"]) == 4
 
 
 # ==========================================
@@ -841,8 +869,8 @@ def test_stage1_not_triggered_by_electrical_equipment():
         notes_text="海尔智家电气机械和器材制造业 电力设备",
     )
     assert not any("稀缺赛道" in e for e in r["evidence"])
-    assert r["stage_id"] == 3
-    assert r["confidence"] == 0.2
+    assert r["stage_id"] is None
+    assert r["confidence"] == 0.0
 
 
 def test_stage3_hits_with_proxy_fields():
@@ -883,8 +911,8 @@ def test_stage_reports_checked_conditions_when_nothing_hits():
         },
         industry="酒、饮料和精制茶制造业",
     )
-    assert r["stage_id"] == 3
-    assert r["confidence"] == 0.2
+    assert r["stage_id"] is None
+    assert r["confidence"] == 0.0
     assert r["checked_conditions"], "应记录未命中条件"
     assert any("capex/rev" in c for c in r["checked_conditions"])
     assert any("营收增速" in c for c in r["checked_conditions"])
@@ -959,6 +987,158 @@ def test_stage_headcount_prefers_public_source_over_proxy():
         industry="通用设备制造业",
     )
     assert proxied["inputs_degraded"]["headcount_growth"] is True
+
+
+# ==========================================
+# 流程裁剪与 Fail-Fast 回归测试
+# ==========================================
+def test_regime_detect_fails_fast_when_vote_missing_and_does_not_persist(tmp_path, monkeypatch):
+    from quant_picker.analysis import regime as rg
+    from quant_picker.contracts.schemas import RegimeSignal
+
+    monkeypatch.setattr(rg, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(
+        rg.RegimeDetector,
+        "_erp_vote",
+        lambda self: (RegimeSignal(signal_type="erp", value=0.5, direction="neutral", strength=0.6), 0.5, []),
+    )
+    monkeypatch.setattr(
+        rg.RegimeDetector,
+        "_trend_vote",
+        lambda self: (None, None, ["trend:no_data"]),
+    )
+    monkeypatch.setattr(
+        rg.RegimeDetector,
+        "_vol_vote",
+        lambda self: (RegimeSignal(signal_type="vol", value=1.0, direction="neutral", strength=0.5), 1.0, []),
+    )
+    with pytest.raises(QuantPickerError, match="三票不完整"):
+        rg.detect_regime(persist=True)
+    assert not (tmp_path / "output" / "regime").exists()
+
+
+def test_snapshot_pe_prefilter_excludes_overvalued_and_stage1_reuses_market_median(monkeypatch):
+    import pandas as pd
+
+    from quant_picker.data import universe as uni_mod
+
+    snap = pd.DataFrame(
+        [
+            {"code": "600001", "name": "便宜", "price": 10.0, "pe_ttm": 10.0, "pb": 1.2, "total_mv": 5e9, "turnover_rate": 1.0},
+            {"code": "600002", "name": "适中", "price": 10.0, "pe_ttm": 20.0, "pb": 1.5, "total_mv": 5e9, "turnover_rate": 1.0},
+            {"code": "600003", "name": "极贵", "price": 10.0, "pe_ttm": 50.0, "pb": 3.0, "total_mv": 5e9, "turnover_rate": 1.0},
+            {"code": "600004", "name": "亏损", "price": 10.0, "pe_ttm": -8.0, "pb": 1.5, "total_mv": 5e9, "turnover_rate": 1.0},
+        ]
+    )
+    monkeypatch.setattr(uni_mod, "load_spot_snapshot", lambda reg: snap)
+
+    class _Reg:
+        class settings:
+            enrich_limit = 50
+
+        @staticmethod
+        def get_listing_table():
+            return {
+                f"60000{i}": {"list_date": "2018-01-01", "industry": "银行"}
+                for i in (1, 2, 3, 4)
+            }
+
+    called = []
+
+    def fake_enrich(codes, **kwargs):
+        called.extend(codes)
+        return {
+            c: {
+                "code": c,
+                "roe_3yr": 0.15,
+                "debt_ratio": 0.30,
+                "goodwill_to_equity": 0.05,
+                "dividend_yield": 0.03,
+                "fcf": 1e8,
+                "equity": 1e9,
+            }
+            for c in codes
+        }
+
+    monkeypatch.setattr(uni_mod, "enrich_fundamentals", fake_enrich)
+    df = uni_mod.build_universe(registry=_Reg(), regime_state="DEFENSIVE")
+    # 正 PE [10, 20, 50] 中位数 = 20；DEFENSIVE pe_vs_median=0.75 -> pe_cut = 15
+    assert df.attrs.get("market_median_pe") == pytest.approx(20.0)
+    assert called == ["600001"]
+
+    s1, notes = stage1_quant_filter(df, load_spec(), top_n=10, regime_state="DEFENSIVE")
+    assert list(s1["code"]) == ["600001"]
+    assert any("沿用全市场正 PE 中位数 20.00" in n for n in notes)
+
+
+def test_eu_spread_boosts_defensive_pack_weight_pre_synthesis():
+    from quant_picker.analysis.delphi import DelphiEngine
+
+    eng = DelphiEngine()
+    base = eng._seat_routing("CAUTIOUS_DEFENSIVE", macro=MacroSnapshot(eu_spread_bp=80.0))
+    stressed = eng._seat_routing("CAUTIOUS_DEFENSIVE", macro=MacroSnapshot(eu_spread_bp=180.0))
+    assert stressed["pack_weights"]["defensive"] > base["pack_weights"]["defensive"]
+    assert stressed["macro_adjustments"]
+
+
+def test_delphi_reuses_passed_history_handles_none_stage_and_propagates_auth_error():
+    from quant_picker.analysis.delphi import DelphiEngine
+    from quant_picker.errors import AuthError
+
+    class _RecordingRegistry:
+        def get_cached_history(self, code):
+            raise AssertionError("上游已传入 history，不应再读盘或联网")
+
+        def get_history(self, code):
+            raise AssertionError("上游已传入 history，不应再联网拉行情")
+
+    class _AuthRouter:
+        def complete_json(self, *args, **kwargs):
+            raise AuthError("401 Unauthorized")
+
+    import pandas as pd
+
+    hist = pd.DataFrame(
+        {
+            "date": pd.bdate_range("2026-01-01", periods=30),
+            "open": [10.0] * 30,
+            "high": [10.2] * 30,
+            "low": [9.8] * 30,
+            "close": [10.1] * 30,
+            "volume": [1000] * 30,
+        }
+    )
+    eng = DelphiEngine(registry=_RecordingRegistry(), router=_AuthRouter())
+    with pytest.raises(AuthError):
+        asyncio.run(
+            eng.run(
+                ticker="600519",
+                stage_context=None,
+                regime_state="DEFENSIVE",
+                fundamentals={"price": 10.1},
+                price=10.1,
+                history=hist,
+            )
+        )
+
+
+def test_allocate_uses_median_daily_vol_or_equal_weight():
+    from quant_picker.pipeline import QuantPickerPipeline
+
+    pipe = QuantPickerPipeline()
+    pipe.stock_meta = {
+        "600001": {"garch_vol_forecast": 0.02},
+        "600002": {},
+    }
+    alloc_partial = pipe.allocate([{"ticker": "600001"}, {"ticker": "600002"}])
+    assert alloc_partial[0].expected_volatility == pytest.approx(0.02)
+    assert alloc_partial[1].expected_volatility == pytest.approx(0.02)
+    assert alloc_partial[0].weight == pytest.approx(0.5)
+
+    pipe.stock_meta = {}
+    alloc_none = pipe.allocate([{"ticker": "600001"}, {"ticker": "600002"}])
+    assert alloc_none[0].weight == pytest.approx(0.5)
+    assert alloc_none[0].expected_volatility == 0.0
 
 
 if __name__ == "__main__":

@@ -47,7 +47,7 @@ def calibrate(
     report: FinalReportSchema,
     macro: Optional[MacroSnapshot],
     spec: Optional[Dict[str, Any]] = None,
-    base_zones: Optional[Tuple[Zone, Zone, float]] = None,
+    base_zones: Optional[Tuple[Optional[Zone], Optional[Zone], Optional[float]]] = None,
 ) -> CalibrationOutcome:
     """对单只股票的报告执行宏观校准。
 
@@ -84,17 +84,11 @@ def calibrate(
     else:
         skipped.append("US10Y 数据不可用，跳过折现率调整")
 
-    # ---------- 欧元区利差 ----------
-    eu_rule = indicators.get("eu_debt_spread", {}) or {}
-    eu_action = eu_rule.get("action", {}) or {}
+    # ---------- 欧元区利差（已前移至 Delphi 合意路由层直接乘到防守派权重） ----------
     if macro and macro.eu_spread_bp is not None:
         if macro.eu_spread_bp > 150:
-            # POST-VOTING 阶段已无法改写专家权重，
-            # 按等价方式体现为置信度上调，并记录说明。
-            conf_mult *= float(eu_action.get("defensive_expert_weight_multiplier", 1.10))
             applied.append(
-                f"欧元区尾部风险预警（法德利差 {macro.eu_spread_bp:.0f}bp）：防守型专家权重上调，"
-                "校准阶段以置信度形式体现"
+                f"欧元区尾部风险预警（法德利差 {macro.eu_spread_bp:.0f}bp）：已于德尔菲合意阶段上调防守派席位权重"
             )
         else:
             skipped.append(f"法德利差 {macro.eu_spread_bp:.0f}bp 未超阈值")
@@ -115,40 +109,15 @@ def calibrate(
     else:
         skipped.append("GPR 数据不可用，跳过地缘风控调整")
 
-    # ---------- DOUGHCON 哨兵（只降置信度） ----------
-    pizz_rule = indicators.get("pizzint_sentinel", {}) or {}
-    pizz_action = pizz_rule.get("action", {}) or {}
-    if macro and macro.pizzint_jumped is not None:
-        if macro.pizzint_jumped:
-            conf_mult *= float(pizz_action.get("geopolitical_agent_confidence_multiplier", 0.80))
-            applied.append("极端事件早期预警（DOUGHCON 档位跳升）：仅下调置信度")
-        else:
-            skipped.append("DOUGHCON 哨兵未触发")
-    else:
-        skipped.append("DOUGHCON 哨兵数据不可用")
-
-    # ---------- 华强北现货背离（只降置信度） ----------
-    hq_rule = indicators.get("huaqiangbei_spot", {}) or {}
-    hq_action = hq_rule.get("action", {}) or {}
-    if macro and macro.huaqiangbei_divergence is not None:
-        industry = str(macro.industry or "")
-        if macro.huaqiangbei_divergence and "电子" in industry:
-            conf_mult *= float(hq_action.get("industry_cycle_confidence_multiplier", 0.85))
-            applied.append("现货与合约价背离，景气度存疑：仅下调置信度")
-        else:
-            skipped.append("华强北现货无背离或不属电子行业")
-    else:
-        skipped.append("华强北现货数据不可用")
-
     # ---------- 应用到报告 ----------
-    if buy_mult != 1.0:
+    if buy_mult != 1.0 and orig_buy is not None:
         buy_mult = _clamp_multiplier(buy_mult, limit)
         out.buy_zone = Zone(
             low=round(orig_buy.low * buy_mult, 4),
             high=round(orig_buy.high * buy_mult, 4),
         )
         multipliers["buy_zone"] = buy_mult
-    if stop_mult != 1.0:
+    if stop_mult != 1.0 and orig_stop is not None:
         stop_mult = _clamp_multiplier(stop_mult, limit)
         out.stop_loss = round(orig_stop * stop_mult, 4)
         multipliers["stop_loss"] = stop_mult
@@ -157,12 +126,12 @@ def calibrate(
         multipliers["confidence"] = conf_mult
 
     # ---------- 边界校验 ----------
-    if out.buy_zone.high < out.buy_zone.low:
+    if out.buy_zone is not None and out.buy_zone.high < out.buy_zone.low:
         log.warning("buy 区间越界，回退到德尔菲中位数区间")
         out.buy_zone = orig_buy
         out.macro_warnings.append("买入区间越界，已回退至德尔菲原始区间")
         applied.append("边界校验：重算买入区间")
-    if out.sell_zone.high < out.sell_zone.low:
+    if out.sell_zone is not None and out.sell_zone.high < out.sell_zone.low:
         out.sell_zone = orig_sell
         out.macro_warnings.append("卖出区间越界，已回退至德尔菲原始区间")
 

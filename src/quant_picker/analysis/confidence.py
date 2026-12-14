@@ -36,10 +36,9 @@ FIELD_SPECS: Dict[str, Tuple[str, float, str]] = {
 
 # 宏观校准指标：缺失时该校准被跳过，买卖区间偏乐观，给一个温和的折减
 MACRO_SPECS: Dict[str, Tuple[str, float]] = {
-    "us10y": ("US10Y", 0.4),
-    "gpr_percentile": ("GPR地缘风险", 0.25),
-    "eu_spread_bp": ("欧元区利差", 0.2),
-    "pizzint_jumped": ("DOUGHCON哨兵", 0.15),
+    "us10y": ("US10Y", 0.45),
+    "gpr_percentile": ("GPR地缘风险", 0.30),
+    "eu_spread_bp": ("欧元区利差", 0.25),
 }
 
 # 代理口径字段（值来自替代口径而非实测）：在 config/agent_spec.yaml 的
@@ -115,10 +114,7 @@ def assess_data_quality(
     )
 
     macro_total = sum(weight for _, weight in MACRO_SPECS.values())
-    # 缺失清单里的键可能与 MACRO_SPECS 不完全一致（例如缺失的是 pizzint_level，
-    # 评估用的是 pizzint_jumped），做一层等价映射
-    missing_alias = {"pizzint_level": "pizzint_jumped"}
-    missing_keys = {missing_alias.get(key, key) for key in macro_missing}
+    missing_keys = set(macro_missing)
     macro_earned = macro_total - sum(
         MACRO_SPECS.get(key, (key, 0.0))[1] for key in missing_keys if key in MACRO_SPECS
     )
@@ -146,12 +142,12 @@ def confidence_factor(quality: Dict[str, Any]) -> float:
 
     - 数据完整度直接作为主折减（缺一半关键字段，置信度就减一半）
     - 宏观校准缺失再按覆盖率做最多 10% 的温和折减
-    - 下限 0.25，避免完全无数据的报告被当作"零置信度"而失去参考价值
+    - 不设虚高下限，数据完全缺失时真实归零（0.0）
     """
     completeness = float(quality.get("completeness", 1.0))
     macro_coverage = float(quality.get("macro_coverage", 1.0))
     factor = completeness * (1.0 - 0.10 * (1.0 - macro_coverage))
-    return round(max(0.25, min(1.0, factor)), 4)
+    return round(max(0.0, min(1.0, factor)), 4)
 
 
 def apply_confidence(

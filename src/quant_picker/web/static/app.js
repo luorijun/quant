@@ -21,9 +21,9 @@
     return s;
   }
   var JUDGE_LABEL = {
-    undervalued: '低估',
-    fairly_valued: '合理',
-    overvalued: '高估'
+    long: '看多',
+    watch: '观察',
+    avoid: '回避'
   };
   var MARKET_LABEL = { cn: 'CN · A 股', hk: 'HK · 港股', us: 'US · 美股' };
   var SOURCE_LABEL = {
@@ -37,9 +37,6 @@
     gpr_percentile: 'GPR（地缘政治风险指数）分位取不到 → 地缘风险风控收紧未触发',
     gpr_index: 'GPR（地缘政治风险指数）取不到 → 地缘风险相关规则被跳过',
     eu_spread_bp: '法德国债利差取不到 → 欧元区尾部风险预警未触发',
-    pizzint_level: 'DOUGHCON 哨兵档位取不到 → 极端事件早期预警未触发',
-    pizzint_jumped: 'DOUGHCON 哨兵跳升信号取不到 → 极端事件预警未触发',
-    huaqiangbei_divergence: '华强北现货/合约价差不可用 → 现货背离预警未触发',
     foreign_debt_high: '外债比例取不到 → 高外债行业排除规则被跳过'
   };
 
@@ -576,7 +573,7 @@
         roe: m.roe_3yr,
         garch: m.garch_vol_forecast,
         industry: cleanText(m.sw_l1) || cleanText(m.industry) || DASH,
-        judgment: cleanText(r.final_judgment),
+        judgment: cleanText(r.direction || r.final_judgment),
         confidence: r.final_confidence,
         quality: r.data_quality ? r.data_quality.completeness : null,
         buyLow: r.buy_zone ? r.buy_zone.low : null,
@@ -771,18 +768,19 @@
     var host = $('overview-stats');
     if (!host) return;
     var regime = window.QuantRegime && window.QuantRegime.state;
-    var regimeState = regime ? (regime.state || 'DEFENSIVE') : 'DEFENSIVE';
+    var unavailable = !regime || regime.available === false || !regime.state;
+    var regimeState = unavailable ? 'UNAVAILABLE' : regime.state;
     var screen = (state.result && state.result.screen) || {};
     var alloc = (state.result && state.result.allocations) || [];
     var reports = (state.result && state.result.reports) || [];
-    var offensive = attackIsOffensive(regimeState);
+    var offensive = !unavailable && attackIsOffensive(regimeState);
 
     var cards = [
       {
         label: '市场状态',
-        value: ATTACK_STATE_TEXT[regimeState] || regimeState,
-        sub: regimeState + (regime && regime.available === false ? ' · 探测不可得，已回退' : ''),
-        tone: offensive ? 'offense' : 'defense'
+        value: unavailable ? '市场状态不可得' : (ATTACK_STATE_TEXT[regimeState] || regimeState),
+        sub: unavailable ? ((regime && regime.error) || '指数或宏观信号缺失') : regimeState,
+        tone: unavailable ? '' : (offensive ? 'offense' : 'defense')
       },
       {
         label: '筛选漏斗',
@@ -814,12 +812,12 @@
     var host = $('attack-state');
     if (!host) return;
     var data = window.QuantRegime && window.QuantRegime.state;
-    if (!data) {
+    if (!data || data.available === false || !data.state) {
       host.innerHTML = '<div class="ds-empty"><b>市场状态不可得</b>' +
-        '<span>后端未连接或探测失败；按最保守口径回退「全守」。</span></div>';
+        '<span>' + esc((data && data.error) || '后端未连接或探测失败，需恢复三票行情或人工指定状态后再运行。') + '</span></div>';
       return;
     }
-    var regimeState = data.state || 'DEFENSIVE';
+    var regimeState = data.state;
     var offensive = attackIsOffensive(regimeState);
     var votes = data.votes || [];
     var voteHtml = votes.length ? votes.map(function (vote) {
@@ -844,7 +842,7 @@
           esc(data.veto_triggered ? '波动率否决升级'
             : (data.hysteresis_pending ? '新状态待确认（2 日滞回）' : '三票多数')) +
         '</span>' +
-        '<span class="ds-stat-sub">' + esc(data.available === false ? '探测不可得，已回退全守' : '确定性计算，LLM 不可改写') + '</span>' +
+        '<span class="ds-stat-sub">确定性计算，LLM 不可改写</span>' +
       '</div>' +
       '<div class="ds-stat" style="grid-column:1/-1">' +
         '<span class="ds-stat-label">三票明细</span>' +
@@ -1173,6 +1171,19 @@
     });
   }
 
+  function previewReportSeats(code) {
+    if (!code || state.attack.status === 'running') return;
+    var reports = (state.result && state.result.reports) || [];
+    for (var i = 0; i < reports.length; i++) {
+      var rep = reports[i];
+      if (String(rep.ticker) === String(code) && rep.seat_outputs && Object.keys(rep.seat_outputs).length) {
+        state.attack.result = rep;
+        renderAttackResult(rep);
+        return;
+      }
+    }
+  }
+
   function renderAttackPicker() {
     var sel = $('attack-code');
     if (!sel) return;
@@ -1189,9 +1200,10 @@
     var hint = $('attack-hint');
     if (hint && state.attack.status !== 'running') {
       hint.textContent = list.length
-        ? '单股链路约 2–4 分钟（15 研究 + 席位投票）'
+        ? '已支持选股结果直接预览；点击发起单股重研可单独刷新（15 研究 + 席位投票）'
         : '没有可用标的：先在运行台跑一次选股。';
     }
+    if (sel.value) previewReportSeats(sel.value);
   }
 
   function setAttackProgress(stage, message, pct) {
@@ -1573,18 +1585,21 @@
     var delphi = d.delphi || rep.delphi || {};
     var cal = d.calibration || rep.calibration || {};
 
-    var judgment = rep.final_judgment || d.final_judgment || d.judgment || null;
+    var judgment = rep.direction || rep.final_judgment || d.direction || d.final_judgment || null;
     var buy = rep.buy_zone || d.buy_zone || null;
     var sell = rep.sell_zone || d.sell_zone || null;
     var stop = isNum(rep.stop_loss) ? rep.stop_loss : (isNum(d.stop_loss) ? d.stop_loss : null);
     var price = isNum(m.price) ? m.price : null;
+    var stageLabel = (stage.stage_id === null || stage.stage_id === undefined)
+      ? '未归类'
+      : ('Stage ' + stage.stage_id);
 
     $('drawer-title').textContent = d.name || rep.name || d.ticker || '—';
     $('drawer-sub').innerHTML =
       '<span class="mono">' + esc(d.ticker || rep.ticker || '') + '</span>' +
-      '<span class="badge judgment-' + esc(judgment || 'fairly_valued') + '">'
+      '<span class="badge judgment-' + (JUDGE_LABEL[judgment] ? esc(judgment) : 'unknown') + '">'
       + esc(JUDGE_LABEL[judgment] || '未知') + '</span>' +
-      '<span class="badge badge-primary">Stage ' + esc(stage.stage_id === undefined ? DASH : stage.stage_id) + '</span>';
+      '<span class="badge badge-primary">' + esc(stageLabel) + '</span>';
 
     var html = '';
 
@@ -1715,6 +1730,26 @@
       });
     }
     html += '</section>';
+
+    /* 统一席位视图 + 缠论结构（主链路结果直接展示在详情抽屉） */
+    var seatsObj = d.seat_outputs || rep.seat_outputs || {};
+    var seatKeys = Object.keys(seatsObj);
+    var chan = d.chanlun_structure || rep.chanlun_structure || null;
+    if (seatKeys.length || (chan && typeof chan === 'object' && Object.keys(chan).length)) {
+      html += '<section class="dsection"><div class="dsection-title">攻防席位与缠论结构</div>';
+      if (chan && typeof chan === 'object' && Object.keys(chan).length) {
+        html += renderChanlunPanel(chan);
+      }
+      if (seatKeys.length) {
+        var packMap = (d.routing && d.routing.seat_pack) || (rep.routing && rep.routing.seat_pack) || {};
+        html += '<div class="ds-grid cols-2" style="margin-top:10px">' +
+          seatKeys.map(function (sid) {
+            var seat = seatsObj[sid];
+            return attackSeatCard(seat.pack || packMap[sid] || 'defensive', seat);
+          }).join('') + '</div>';
+      }
+      html += '</section>';
+    }
 
     /* 数据完整度（置信度折减依据） */
     var dq = rep.data_quality || d.data_quality || null;
@@ -2053,17 +2088,15 @@
     { key: 'industry', name: '行业', sub: '申万一级 / 证监会分类', metric: 'sw_l1', altMetric: 'industry', channel: 'fundamentals',
       sourceHint: '基本面通道', note: 'Stage2 申万一级行业限额（同行业最多 1 只）与高外债行业排除规则的输入。' },
     { key: 'main_outflow', name: '主力资金流', sub: '5 日净流出比阈值 5%', metric: 'main_outflow_5d_ratio', channel: 'fundamentals',
-      sourceHint: '需 Tushare moneyflow', note: '净流出比 > 5% 触发 Stage3 剔除；取不到时该规则按铁律跳过。' },
+      sourceHint: '东财主力净流实测 / 日线成交额代理', note: '净流出比 > 5% 触发 Stage3 剔除；在 Stage3 复用已拉取日线计算。' },
     { key: 'ma200', name: 'MA200', sub: 'Stage3 跌破剔除', metric: 'ma200', channel: 'history',
-      sourceHint: '需历史行情序列', note: '收盘价跌破 MA200 且放量即剔除；取不到时该规则按铁律跳过。' },
+      sourceHint: '需历史行情序列（>=60 个交易日）', note: '收盘价跌破 MA200 且放量即剔除；不足 60 日跳过均线规则，不造近似值。' },
     { key: 'us10y', name: 'US10Y', sub: '美债 10 年期收益率', macroKeys: ['us10y'], channel: 'macro', sourceHint: 'FRED 宏观通道 / akshare 中债美债',
       note: '> 5% 时压制科技股权重；不可得时折现率校准按铁律跳过，不猜测数值。' },
     { key: 'gpr', name: 'GPR', sub: '地缘政治风险指数', macroKeys: ['gpr_percentile', 'gpr_index'], channel: 'macro',
       sourceHint: 'Caldara-Iacoviello 官方月度指数（可用 QUANT_GPR_ENDPOINT 覆盖）', note: '> 60 分位时排除航空、旅游、高外债行业并收紧止损。' },
     { key: 'eu_spread', name: '欧元区利差', sub: '法德国债利差（bp）', macroKeys: ['eu_spread_bp'], channel: 'macro',
-      sourceHint: 'ECB 10Y 收敛标准利率（可用 QUANT_EU_SPREAD_ENDPOINT 覆盖）', note: '> 150bp 时提高防守型专家权重。' },
-    { key: 'pizzint', name: 'DOUGHCON 哨兵', sub: '极端事件早期预警', macroKeys: ['pizzint_level', 'pizzint_jumped'], channel: 'macro',
-      sourceHint: 'GPR 跳升代理（可用 QUANT_PIZZINT_ENDPOINT 覆盖）', note: '档位跳升时只下调地缘类 agent 置信度（不改估值方向）；当前为代理口径，显式标注 source=proxy:*。' }
+      sourceHint: 'ECB 10Y 收敛标准利率（可用 QUANT_EU_SPREAD_ENDPOINT 覆盖）', note: '仅采用法德 10Y 真实利差；> 150bp 时直接在合意阶段提高防守型席位权重。' }
   ];
 
   /* 后端 /api/sources 的 notes 按关键词回写到对应字段的备注里 */
@@ -2079,7 +2112,6 @@
     { key: 'industry', keywords: ['行业'] },
     { key: 'gpr', keywords: ['GPR'] },
     { key: 'eu_spread', keywords: ['利差'] },
-    { key: 'pizzint', keywords: ['DOUGHCON', '哨兵'] },
     { key: 'main_outflow', keywords: ['资金流'] }
   ];
 
@@ -2096,14 +2128,8 @@
       body: '默认走 Caldara-Iacoviello 官方月度指数；想换成自家口径时填这个端点。' },
     { env: 'QUANT_EU_SPREAD_ENDPOINT', title: '欧元区（法德）利差（覆盖默认口径）', fields: ['欧元区利差'],
       body: '默认走 ECB 10Y 收敛标准利率；想换成自家口径时填这个端点。' },
-    { env: 'QUANT_PIZZINT_ENDPOINT', title: 'DOUGHCON 哨兵（覆盖默认代理）', fields: ['DOUGHCON 哨兵'],
-      body: '默认用 GPR 跳升做代理（source=proxy:*）；有内部口径时填这个端点。' },
-    { env: 'QUANT_HUAIQIANGBEI_ENDPOINT', title: '华强北现货 / 合约价', fields: ['行业'],
-      body: '电子行业现货与合约价背离预警的数据源；未配置时该预警不触发。' },
     { env: null, title: '技术面补全（MA200 / 主力资金流）', fields: ['MA200', '主力资金流', '历史行情'],
-      body: '后端已接好历史行情（akshare 优先，Baostock / 同花顺连接器兜底）与东财主力资金流实测通道。' +
-        '若仍显示「不可得」，通常是该股票落在基本面补全额度之外（--enrich-limit）——把额度调大即可覆盖；' +
-        '数据源本身不可用时则按铁律跳过该规则，不猜测数值。' }
+      body: '后端已接好历史行情（akshare 优先，Baostock / 同花顺连接器兜底）与东财主力资金流实测通道，并在 Stage3 复用已下载日线。' }
   ];
 
   function availReports() {
@@ -2561,6 +2587,7 @@
         state.attack.code = attackCode.value || null;
         var btn = $('btn-attack-run');
         if (btn) btn.disabled = !attackCode.value || state.attack.status === 'running';
+        if (attackCode.value) previewReportSeats(attackCode.value);
       });
     }
     var attackRun = $('btn-attack-run');

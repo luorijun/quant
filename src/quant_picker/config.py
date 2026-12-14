@@ -163,19 +163,10 @@ class Settings:
     # 可选哨兵端点
     gpr_endpoint: str = ""
     eu_spread_endpoint: str = ""
-    pizzint_endpoint: str = ""
-    huaqiangbei_endpoint: str = ""
     us10y_endpoint: str = ""
     us10y_value: Optional[float] = None
 
-    # 规约里的额外运行项
-    external_delphi_enabled: bool = False
-    external_delphi_entrypoint: str = ""
-
     # 攻防火控状态（regime）
-    # 默认 False：regime 探测要拉指数/债券行情，**不放进筛选热路径**，
-    # 由调用方（MCP 工具 / Web 入口）在边界上显式探测一次并注入。
-    auto_detect_regime: bool = False
     regime_timeout: int = 30
 
     spec_path: Path = field(default=SPEC_PATH)
@@ -183,8 +174,6 @@ class Settings:
     @classmethod
     def from_env(cls, spec_path: Optional[Path] = None) -> "Settings":
         load_dotenv_if_present()
-        spec = load_spec(spec_path)
-        ext = spec.get("core_pipeline", {}).get("external_delphi", {}) or {}
 
         settings = cls(
             minimax_api_base=os.environ.get("MINIMAX_API_BASE", cls.minimax_api_base).rstrip("/"),
@@ -204,17 +193,12 @@ class Settings:
             enrich_limit=_env_int("QUANT_ENRICH_LIMIT", cls.enrich_limit),
             gpr_endpoint=os.environ.get("QUANT_GPR_ENDPOINT", ""),
             eu_spread_endpoint=os.environ.get("QUANT_EU_SPREAD_ENDPOINT", ""),
-            pizzint_endpoint=os.environ.get("QUANT_PIZZINT_ENDPOINT", ""),
-            huaqiangbei_endpoint=os.environ.get("QUANT_HUAIQIANGBEI_ENDPOINT", ""),
             us10y_endpoint=os.environ.get("QUANT_US10Y_ENDPOINT", ""),
             us10y_value=(
                 _env_float("QUANT_US10Y_VALUE", float("nan"))
                 if os.environ.get("QUANT_US10Y_VALUE")
                 else None
             ),
-            external_delphi_enabled=bool(ext.get("enabled", False)),
-            external_delphi_entrypoint=os.environ.get("DELPHI_ENTRYPOINT", ext.get("entrypoint", "") or ""),
-            auto_detect_regime=_env_bool("QUANT_AUTO_DETECT_REGIME", cls.auto_detect_regime),
             regime_timeout=_env_int("QUANT_REGIME_TIMEOUT", cls.regime_timeout),
         )
         if spec_path is not None:

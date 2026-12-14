@@ -350,17 +350,6 @@ def test_delphi_passes_timeout_when_supported_and_keeps_legacy_router_compatible
             system = messages[0]["content"]
             if "研究 agent" in system:
                 return {"score": 0.6, "confidence": 0.5, "evidence_list": ["[需求] 测试"]}, None
-            if "投票 agent" in system:
-                return {
-                    "buy_low": 9.0,
-                    "buy_high": 10.0,
-                    "sell_low": 12.0,
-                    "sell_high": 13.0,
-                    "stop_loss": 8.0,
-                    "judgment": "undervalued",
-                    "confidence": 0.7,
-                    "rationale": "测试",
-                }, None
             return {
                 "dimension_scores": {"fundamental": 3, "industry": 3, "risk": 3, "valuation_tech": 3},
                 "score_reason": "测试",
@@ -370,7 +359,7 @@ def test_delphi_passes_timeout_when_supported_and_keeps_legacy_router_compatible
                 "sell_zone": {"low": 12.0, "high": 13.0},
                 "stop_loss": 8.0,
                 "invalidation": "跌破 8.0",
-                "evidence_list": ["[结构] 中枢上方", "[买点] 三买", "[证伪] 跌破 8.0"],
+                "evidence_list": ["[结构] 中枢上方", "[买点] 三买", "[证伪] 跌破 8.0", "[需求] 测试", "[供给] 测试", "[关键点] 测试", "[纪律] 测试", "[基本面] 测试", "[风险] 测试", "[估值] 测试"],
                 "catalysts": [],
             }, None
 
@@ -378,16 +367,8 @@ def test_delphi_passes_timeout_when_supported_and_keeps_legacy_router_compatible
     spec = load_spec()
     engine = DelphiEngine(settings=settings, spec=spec, router=_TimeoutRouter())
 
-    res_classic = asyncio.run(
-        engine.run("600519", stage_context=1, fundamentals={"price": 10.0}, price=10.0)
-    )
-    assert res_classic.votes
-    assert ("research_agents", 42) in recorded
-    assert ("voting_agents", 42) in recorded
-
-    recorded.clear()
     res_seats = asyncio.run(
-        engine.run_seats(
+        engine.run(
             "600519",
             stage_context=1,
             regime_state="OFFENSIVE",
@@ -396,6 +377,7 @@ def test_delphi_passes_timeout_when_supported_and_keeps_legacy_router_compatible
         )
     )
     assert res_seats["seat_outputs"]
+    assert res_seats["votes"]
     assert ("research_agents", 42) in recorded
     assert ("voting_agents", 99) in recorded
 

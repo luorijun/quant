@@ -17,6 +17,7 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..config import spec_get
+from ..errors import QuantPickerError
 
 log = logging.getLogger(__name__)
 
@@ -171,21 +172,25 @@ def stage1_quant_filter(
     total = len(df)
 
     # ---------- 动态 PE 阈值 ----------
-    # 只在「正 PE」上计算中位数：负 PE = 亏损股，若不剔除会被当成"最便宜"而霸占价值池
+    # 只在「正 PE」上计算中位数：负 PE = 亏损股，若不剔除会被当成"最便宜"而霸占价值池。
+    # 若快照级粗筛已把全市场正 PE 中位数写入 universe.attrs，直接沿用，避免对便宜子集二次算中位数。
     pe_ratio = float(thresholds.get("pe_vs_median", 0.8))
-    valid_pe = None
-    if "pe_ttm" in df.columns:
-        valid_pe = df["pe_ttm"].where(df["pe_ttm"] > 0)
-    if valid_pe is not None and valid_pe.notna().any():
+    valid_pe = df["pe_ttm"].where(df["pe_ttm"] > 0) if "pe_ttm" in df.columns else None
+    attr_median = getattr(universe, "attrs", {}).get("market_median_pe")
+    if attr_median is not None and float(attr_median) > 0 and valid_pe is not None:
+        market_median_pe = float(attr_median)
+        pe_cut = market_median_pe * pe_ratio
+        notes.append(
+            f"沿用全市场正 PE 中位数 {market_median_pe:.2f}，PE 阈值 {pe_cut:.2f} (中位数×{pe_ratio})"
+        )
+    elif valid_pe is not None and valid_pe.notna().any():
         market_median_pe = float(valid_pe.median())
         pe_cut = market_median_pe * pe_ratio
         notes.append(
             f"市场 PE 中位数 {market_median_pe:.2f}（仅统计正 PE），PE 阈值 {pe_cut:.2f} (中位数×{pe_ratio})"
         )
     else:
-        market_median_pe = None
-        pe_cut = None
-        notes.append("PE 数据不可得，跳过动态 PE 阈值")
+        raise QuantPickerError("Stage1 缺少有效 PE 数据，无法执行动态 PE 阈值筛选")
 
     # ---------- 硬排除 ----------
     drop_reasons: Dict[str, List[str]] = {}
@@ -197,31 +202,27 @@ def stage1_quant_filter(
     if "is_st" in df.columns:
         _mark(df["is_st"].fillna(False).astype(bool), "ST")
 
-    if _field_available(df, "list_days"):
-        ipo_min = int(thresholds.get("ipo_min_days", 365))
-        _mark(df["list_days"].fillna(99999) < ipo_min, f"上市不足{ipo_min}天")
-    else:
-        notes.append("上市时间数据不可得，跳过 IPO<1yr 排除")
+    if not _field_available(df, "list_days"):
+        raise QuantPickerError("Stage1 缺少上市天数数据，无法执行上市不足一年硬排除")
+    ipo_min = int(thresholds.get("ipo_min_days", 365))
+    _mark(df["list_days"].fillna(99999) < ipo_min, f"上市不足{ipo_min}天")
 
     if "suspended" in df.columns:
         _mark(df["suspended"].fillna(False).astype(bool), "停牌")
 
+    if not _field_available(df, "debt_ratio"):
+        raise QuantPickerError("Stage1 缺少资产负债率数据，无法执行负债率硬排除")
     debt_max = float(thresholds.get("debt_ratio_max", 0.60))
-    if _field_available(df, "debt_ratio"):
-        _mark(df["debt_ratio"] > debt_max, f"资产负债率>{debt_max:.0%}")
-    else:
-        notes.append("资产负债率数据不可得，跳过该硬排除")
+    _mark(df["debt_ratio"] > debt_max, f"资产负债率>{debt_max:.0%}")
 
+    if not _field_available(df, "goodwill_to_equity"):
+        raise QuantPickerError("Stage1 缺少商誉数据，无法执行商誉硬排除")
     gw_max = float(thresholds.get("goodwill_equity_max", 0.30))
-    if _field_available(df, "goodwill_to_equity"):
-        _mark(df["goodwill_to_equity"] > gw_max, f"商誉/净资产>{gw_max:.0%}")
-    else:
-        notes.append("商誉数据不可得，跳过该硬排除")
+    _mark(df["goodwill_to_equity"] > gw_max, f"商誉/净资产>{gw_max:.0%}")
 
-    if pe_cut is not None:
-        # PE 不可得或为负（亏损）= 无法证明其便宜，不进入价值池
-        _mark(valid_pe.isna(), "PE 不可得或非正（无法证明便宜）")
-        _mark(df["pe_ttm"] > pe_cut, f"PE>{pe_cut:.2f}")
+    # PE 不可得或为负（亏损）= 无法证明其便宜，不进入价值池
+    _mark(valid_pe.isna(), "PE 不可得或非正（无法证明便宜）")
+    _mark(df["pe_ttm"] > pe_cut, f"PE>{pe_cut:.2f}")
 
     if drop_reasons:
         drop_mask = df["code"].isin(list(drop_reasons.keys()))
@@ -261,8 +262,9 @@ def stage1_quant_filter(
         applied += weight
         used.append(f"{factor}×{weight:g}")
 
-    if applied > 0:
-        score = score / applied  # 缺失因子不稀释权重，归一化后仍在 0~1
+    if applied <= 0:
+        raise QuantPickerError("Stage1 无任何可用打分因子，无法对股票池排序")
+    score = score / applied  # 缺失因子不稀释权重，归一化后仍在 0~1
     notes.append(
         "Stage1 打分因子: " + (", ".join(used) if used else "（无可用因子）")
         + (f"；数据不可得未参与: {', '.join(skipped)}" if skipped else "")

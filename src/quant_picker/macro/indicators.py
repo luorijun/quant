@@ -3,12 +3,11 @@
 可用性策略：
 - US10Y：手动值 QUANT_US10Y_VALUE -> bond_zh_us_rate（akshare 中美国债收益率）
         -> FRED api（需 FRED_API_KEY）-> FRED fredgraph.csv（免 Key）
-- GPR / 欧元区利差 / DOUGHCON 哨兵 / 华强北现货：
+- GPR / 欧元区利差：
   先走自定义端点（环境变量，返回 JSON），端点未配置或不可得时回落公开宏观通道：
   - GPR 分位/水平：Caldara-Iacoviello 官方月度导出（落盘缓存 24 小时）
   - 欧元区利差：ECB「Long-term interest rate for convergence purposes」
-    （各国 10Y 长端利率；法国取不到时用意大利 BTP 代理并在 notes 标明）
-  - DOUGHCON 哨兵：无公开源，用 GPR 跳升做**代理口径**（notes 标明）
+    （仅使用法国 10Y 与德国 10Y 真实法德利差；任一国缺失则返回不可用）
   仍然取不到的指标记为「不可用」，校准时跳过该条并写入 warning——不猜、不硬编码。
 """
 
@@ -124,30 +123,6 @@ class MacroIndicators:
         reg = registry or ProviderRegistry(self.settings)
         return reg.get_eu_spread_bp()
 
-    def pizzint(self, registry: Optional[ProviderRegistry] = None) -> Dict[str, Any]:
-        """DOUGHCON 哨兵（level / jumped）。
-
-        取值顺序：自定义端点 -> GPR 跳升代理（无公开 DOUGHCON 数据源）。
-        """
-        level = self.fetch_json(self.settings.pizzint_endpoint, "level")
-        jumped = self.fetch_json(self.settings.pizzint_endpoint, "jumped")
-        if level is not None:
-            out: Dict[str, Any] = {"level": level}
-            if jumped is not None:
-                out["jumped"] = bool(jumped)
-            return out
-
-        reg = registry or ProviderRegistry(self.settings)
-        detail = reg.get_pizzint()
-        if not detail:
-            return {"level": None}
-        out = {"level": detail.get("level")}
-        if detail.get("jumped") is not None:
-            out["jumped"] = bool(detail.get("jumped"))
-        out["notes"] = detail.get("notes") or []
-        out["approximate"] = bool(detail.get("approximate"))
-        return out
-
 
 def collect_macro_snapshot(
     settings: Optional[Settings] = None,
@@ -174,24 +149,11 @@ def collect_macro_snapshot(
     if eu_spread is None:
         missing.append("eu_spread_bp")
 
-    pizz = indicators.pizzint(registry)
-    if pizz.get("level") is None:
-        missing.append("pizzint_level")
-
-    hq_divergence = None
-    if settings.huaqiangbei_endpoint:
-        hq_divergence = indicators.fetch_json(settings.huaqiangbei_endpoint, "divergence")
-        if hq_divergence is None:
-            missing.append("huaqiangbei_divergence")
-
     return MacroSnapshot(
         us10y=us10y,
         gpr_index=gpr_idx,
         gpr_percentile=gpr_pct,
         eu_spread_bp=eu_spread,
-        pizzint_level=pizz.get("level"),
-        pizzint_jumped=pizz.get("jumped"),
-        huaqiangbei_divergence=bool(hq_divergence) if hq_divergence is not None else None,
         industry=industry,
         missing=missing,
     )
